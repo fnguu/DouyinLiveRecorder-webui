@@ -155,13 +155,18 @@ async def get_tiktok_stream_url(json_data: dict, video_quality: str, proxy_addr:
 
 @trace_error_decorator
 async def get_kuaishou_stream_url(json_data: dict, video_quality: str) -> dict:
-    if json_data['type'] == 1 and not json_data["is_live"]:
+    # 快手接口偶尔返回一份没有 anchor_name 的空壳（风控、直播间不存在、网络半通），
+    # 直接下标会抛 KeyError，而外层是「出错就整轮重来」——于是每 2 秒报一次错、
+    # 开播检测永远走不到推送那一步。这里按「没开播」处理，让循环正常等待。
+    if not json_data:
+        return {"anchor_name": '', "is_live": False}
+    if json_data.get('type') == 1 and not json_data.get("is_live"):
         return json_data
-    live_status = json_data['is_live']
+    live_status = json_data.get('is_live')
 
     result = {
         "type": 2,
-        "anchor_name": json_data['anchor_name'],
+        "anchor_name": json_data.get('anchor_name', ''),
         "is_live": live_status,
     }
 

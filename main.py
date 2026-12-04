@@ -156,6 +156,38 @@ def ui_danmaku_ok(url: str) -> bool:
         return True
 
 
+# ---------------------------------------------------------------- 开播推送去重
+# 「已推送过开播通知」原来只是个线程局部变量（start_pushed），而这个线程的外层
+# while 一旦因为异常重来，局部变量就被重置 —— 开播那一刻只要取流/建目录出了岔子，
+# 同一个直播就会被推送两次（用户实测就是这样）。
+# 改成按直播间的进程级登记：检测到关播才清掉，线程怎么重进都不会重复推。
+LIVE_PUSH_COOLDOWN = 1800.0     # 兜底：登记未清除时，半小时内不重复推
+_live_push_lock = threading.Lock()
+_live_pushed: dict = {}
+
+
+def live_push_once(live_url: str) -> bool:
+    """登记「这个直播间已经处理过开播」。返回 True 表示本次该推送。"""
+    now = time.time()
+    with _live_push_lock:
+        prev = _live_pushed.get(live_url)
+        if prev is not None and now - prev < LIVE_PUSH_COOLDOWN:
+            return False
+        _live_pushed[live_url] = now
+        return True
+
+
+def live_push_reset(live_url: str) -> None:
+    """检测到关播/不再监控时清掉登记，下次开播还能正常推送。"""
+    with _live_push_lock:
+        _live_pushed.pop(live_url, None)
+
+
+def live_push_done(live_url: str) -> bool:
+    with _live_push_lock:
+        return live_url in _live_pushed
+
+
 def subtitle_style_kwargs() -> dict:
     """配置里的 ASS 排版参数 -> start_danmaku 的关键字参数（抖音、B站共用）。"""
     return {
@@ -576,6 +608,9 @@ def push_message(record_name: str, live_url: str, content: str) -> None:
         if platform in live_status_push.upper():
             try:
                 result = func()
+                # 单独打一条日志：stdout 那边和循环打印混在一起，排查重复推送时不好 grep
+                logger.info(f'{record_name} 直播状态推送 -> {platform}'
+                            f'（成功{len(result["success"])} 失败{len(result["error"])}）')
                 print(f'提示信息：已经将[{record_name}]直播状态消息推送至你的{platform},'
                       f' 成功{len(result["success"])}, 失败{len(result["error"])}')
             except Exception as e:
@@ -953,6 +988,8 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
             count_time = time.time()
             retry = 0
             record_quality_zh, record_url, anchor_name = url_data
+            # 外层 while 重进时，用进程级登记恢复「本场是否已经推过开播」
+            start_pushed = live_push_done(record_url)
             record_quality = get_quality_code(record_quality_zh)
             ui_mark(record_url, status='waiting', name=anchor_name or '')
             proxy_address = proxy_addr
@@ -1504,6 +1541,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                             print(f"[{anchor_name}]已被注释,本条线程将会退出")
                             ui_unmark(record_url)
                             clear_record_info(record_name, record_url)
+                            live_push_reset(record_url)   # 不再监控，下次重新添加要能再推
                             return
 
                         if not url_data[-1] and run_once is False:
@@ -1534,6 +1572,8 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                         daemon=True
                                     ).start()
                                 start_pushed = False
+                            # 关播了就清掉登记，下次开播还能正常推送
+                            live_push_reset(record_url)
 
                         else:
                             content = f"\r{record_name} 正在直播中..."
@@ -1541,7 +1581,12 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                             ui_mark(record_url, status='live', name=record_name, platform=platform)
 
                             if live_status_push and not start_pushed and ui_notify_ok(record_url):
-                                if begin_show_push:
+                                # 同一场直播只推一次：线程因异常重进、或同一房间被起了
+                                # 两个线程，都不会再推第二条
+                                first_seen = live_push_once(record_url)
+                                if not first_seen:
+                                    logger.debug(f'{record_name} 开播通知已推送过，跳过重复推送')
+                                elif begin_show_push:
                                     push_content = "直播间状态更新：[直播间名称] 正在直播中，时间：[时间]"
                                     if begin_push_message_text:
                                         push_content = begin_push_message_text
