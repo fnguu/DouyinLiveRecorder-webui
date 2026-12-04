@@ -227,6 +227,100 @@ def stop_danmaku_by_key(key) -> None:
             pass
 
 
+# ---------------------------------------------------------------- 只录弹幕（不录视频）
+# 「只推送通知不录制」以前是纯睡觉：开播提醒照发，但弹幕也不抓。现在这条路
+# 会把弹幕照常抓下来（受「录制弹幕」全局开关 + 主播的弹幕开关控制），
+# 只是不起 ffmpeg、不落视频；关播时自动收尾。
+_danmaku_only: dict = {}            # 直播间地址 -> 弹幕文件前缀（不含扩展名）
+_danmaku_only_retry: dict = {}      # 起不来时记一笔，5 分钟内不再反复试（避免一秒一个空文件）
+_danmaku_only_lock = threading.Lock()
+
+
+def build_save_folder(platform: str, anchor_name: str, title: str = '', now: str = '') -> str:
+    """保存目录：保存路径 + 平台 +（主播 / 日期 / 标题）规则，顺手建好目录。"""
+    now = now or datetime.datetime.today().strftime("%Y-%m-%d_%H-%M-%S")
+    full_path = f'{default_path}/{platform}'
+    try:
+        if len(video_save_path) > 0:
+            if not video_save_path.endswith(('/', '\\')):
+                full_path = f'{video_save_path}/{platform}'
+            else:
+                full_path = f'{video_save_path}{platform}'
+        full_path = full_path.replace("\\", '/')
+        if folder_by_author:
+            full_path = f'{full_path}/{anchor_name}'
+        if folder_by_time:
+            full_path = f'{full_path}/{now[:10]}'
+        if folder_by_title and title:
+            if folder_by_time:
+                full_path = f'{full_path}/{title}_{anchor_name}'
+            else:
+                full_path = f'{full_path}/{now[:10]}_{title}'
+        if not os.path.exists(full_path):
+            os.makedirs(full_path)
+    except Exception as e:
+        logger.error(f"建目录失败: {e} 发生错误的行数: {e.__traceback__.tb_lineno}")
+    return full_path
+
+
+def start_danmaku_only(record_name: str, record_url: str, platform: str, anchor_name: str,
+                       title: str = '') -> None:
+    """不开 ffmpeg、只抓弹幕。同一个直播间只起一条连接，重复调用直接返回。"""
+    with _danmaku_only_lock:
+        if record_url in _danmaku_only:
+            return
+        if time.time() - _danmaku_only_retry.get(record_url, 0) < 300:
+            return
+    if not ui_danmaku_ok(record_url):
+        return
+    now = datetime.datetime.today().strftime("%Y-%m-%d_%H-%M-%S")
+    folder = build_save_folder(platform, anchor_name, title, now)
+    base = f'{folder}/{anchor_name}_{now}'
+    formats = danmaku_formats_list()
+    sync_start = datetime.datetime.now()
+    started = False
+    if danmaku_enabled and 'douyin.com' in record_url:
+        room_id = danmaku_room_ids.get(record_url)
+        if not room_id:
+            # 匿名探活拿到的是「已开播」，没有走完整取流那一步，这里补一次房号解析
+            try:
+                room_id, _anchor = danmaku.resolve_room_id(record_url)
+            except Exception as exc:
+                logger.debug(f'[{record_name}] 解析抖音 room_id 失败: {exc}')
+                room_id = None
+        if room_id:
+            started = danmaku.start_danmaku(
+                room_id=room_id, save_file_path=base + '.mp4', anchor_name=anchor_name,
+                cookie=dy_cookie, formats=formats, sync_start=sync_start,
+                **subtitle_style_kwargs())
+    elif bili_danmaku_enabled and 'bilibili.com' in record_url:
+        match = re.search(r'bilibili\.com/(?:blanc/)?(\d+)', record_url)
+        if match:
+            started = danmaku_bili.start_danmaku(
+                room_id=match.group(1), save_file_path=base + '.mp4', anchor_name=anchor_name,
+                cookie=bili_cookie, formats=formats, sync_start=sync_start,
+                **subtitle_style_kwargs())
+    if started:
+        with _danmaku_only_lock:
+            _danmaku_only[record_url] = base
+            _danmaku_only_retry.pop(record_url, None)
+        logger.info(f'{anchor_name} 未录制视频，仅录制弹幕 -> {base}.xml')
+    else:
+        with _danmaku_only_lock:
+            _danmaku_only_retry[record_url] = time.time()
+        logger.debug(f'[{record_name}] 仅弹幕模式：本平台/本主播未开启弹幕录制')
+
+
+def stop_danmaku_only(record_url: str) -> None:
+    """关播或不再监控时收掉「只录弹幕」的会话。"""
+    with _danmaku_only_lock:
+        base = _danmaku_only.pop(record_url, None)
+        _danmaku_only_retry.pop(record_url, None)
+    if base:
+        stop_danmaku_by_key(base)
+        logger.info(f'{os.path.basename(base)} 仅弹幕录制已结束')
+
+
 def signal_handler(_signal, _frame):
     """容器 stop / kill 时先让 ffmpeg 安全收尾，避免录像文件损坏。"""
     global exit_recording
@@ -1542,6 +1636,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                             ui_unmark(record_url)
                             clear_record_info(record_name, record_url)
                             live_push_reset(record_url)   # 不再监控，下次重新添加要能再推
+                            stop_danmaku_only(record_url)  # 只录弹幕的会话也一并收掉
                             return
 
                         if not url_data[-1] and run_once is False:
@@ -1557,6 +1652,8 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                         if port_info['is_live'] is False:
                             print(f"\r{record_name} 等待直播... ")
                             ui_mark(record_url, status='idle', name=record_name, platform=platform)
+                            # 关播了：把「只录弹幕」的会话收尾（视频模式下这是空操作）
+                            stop_danmaku_only(record_url)
 
                             if start_pushed:
                                 if over_show_push and ui_notify_ok(record_url):
@@ -1601,9 +1698,15 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                 start_pushed = True
 
                             if disable_record:
+                                # 不录视频：开播提醒上面已经发过，弹幕照常抓
+                                start_danmaku_only(record_name, record_url, platform, anchor_name,
+                                                   port_info.get('title') or '')
                                 time.sleep(push_check_seconds)
                                 continue
 
+                            # 要录视频了：先把「只录弹幕」的会话收掉，
+                            # 免得同一个房间同时挂两条弹幕连接（视频模式这里是空操作）
+                            stop_danmaku_only(record_url)
                             real_url = select_source_url(record_url, port_info)
                             full_path = f'{default_path}/{platform}'
                             if real_url:
@@ -1613,28 +1716,8 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                 if live_title:
                                     live_title = clean_name(live_title)
                                     title_in_name = live_title + '_' if filename_by_title else ''
-
-                                try:
-                                    if len(video_save_path) > 0:
-                                        if not video_save_path.endswith(('/', '\\')):
-                                            full_path = f'{video_save_path}/{platform}'
-                                        else:
-                                            full_path = f'{video_save_path}{platform}'
-
-                                    full_path = full_path.replace("\\", '/')
-                                    if folder_by_author:
-                                        full_path = f'{full_path}/{anchor_name}'
-                                    if folder_by_time:
-                                        full_path = f'{full_path}/{now[:10]}'
-                                    if folder_by_title and port_info.get('title'):
-                                        if folder_by_time:
-                                            full_path = f'{full_path}/{live_title}_{anchor_name}'
-                                        else:
-                                            full_path = f'{full_path}/{now[:10]}_{live_title}'
-                                    if not os.path.exists(full_path):
-                                        os.makedirs(full_path)
-                                except Exception as e:
-                                    logger.error(f"错误信息: {e} 发生错误的行数: {e.__traceback__.tb_lineno}")
+                                # 目录规则和「只录弹幕」共用一份实现，别让两边跑偏
+                                full_path = build_save_folder(platform, anchor_name, live_title or '', now)
 
                                 if platform != '自定义录制直播':
                                     if enable_https_recording and real_url.startswith("http://"):
