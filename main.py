@@ -164,6 +164,7 @@ def ui_danmaku_ok(url: str) -> bool:
 LIVE_PUSH_COOLDOWN = 1800.0     # 兜底：登记未清除时，半小时内不重复推
 _live_push_lock = threading.Lock()
 _live_pushed: dict = {}
+_live_offline_hits: dict = {}   # 连续检测到「关播」的次数：偶发抖动不能算下播
 
 
 def live_push_once(live_url: str) -> bool:
@@ -181,11 +182,37 @@ def live_push_reset(live_url: str) -> None:
     """检测到关播/不再监控时清掉登记，下次开播还能正常推送。"""
     with _live_push_lock:
         _live_pushed.pop(live_url, None)
+        _live_offline_hits.pop(live_url, None)
 
 
 def live_push_done(live_url: str) -> bool:
     with _live_push_lock:
         return live_url in _live_pushed
+
+
+def live_push_live(live_url: str) -> None:
+    """看到「在直播」就把下播计数清零。"""
+    with _live_push_lock:
+        _live_offline_hits.pop(live_url, None)
+
+
+def live_push_confirm_offline(live_url: str) -> bool:
+    """连续两次检测到关播才认为真的下播，返回 True 表示可以收尾。
+
+    平台接口偶尔会抽风给一次「未开播」（风控限流、CDN 抖动），只凭一次判断
+    就把推送登记清掉的话，下一轮又看到直播会再推一条开播通知——两次推送
+    很多时候就是这么来的。
+    """
+    with _live_push_lock:
+        hits = _live_offline_hits.get(live_url, 0) + 1
+        _live_offline_hits[live_url] = hits
+        if hits < 2:
+            return False
+        _live_offline_hits.pop(live_url, None)
+        had = _live_pushed.pop(live_url, None)
+    if had:
+        logger.info(f'{live_url} 连续两次检测到关播，清除开播推送登记')
+    return True
 
 
 def subtitle_style_kwargs() -> dict:
@@ -1655,7 +1682,10 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                             # 关播了：把「只录弹幕」的会话收尾（视频模式下这是空操作）
                             stop_danmaku_only(record_url)
 
-                            if start_pushed:
+                            # 连续两次检测到关播才算真的下播：平台接口偶发一次
+                            # 「未开播」时既不该发关播通知，也不该清掉开播登记，
+                            # 否则下一轮看到直播又会推一条开播通知
+                            if live_push_confirm_offline(record_url) and start_pushed:
                                 if over_show_push and ui_notify_ok(record_url):
                                     push_content = "直播间状态更新：[直播间名称] 直播已结束！时间：[时间]"
                                     if over_push_message_text:
@@ -1669,13 +1699,12 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                         daemon=True
                                     ).start()
                                 start_pushed = False
-                            # 关播了就清掉登记，下次开播还能正常推送
-                            live_push_reset(record_url)
 
                         else:
                             content = f"\r{record_name} 正在直播中..."
                             print(content)
                             ui_mark(record_url, status='live', name=record_name, platform=platform)
+                            live_push_live(record_url)   # 在直播，清掉下播计数
 
                             if live_status_push and not start_pushed and ui_notify_ok(record_url):
                                 # 同一场直播只推一次：线程因异常重进、或同一房间被起了
