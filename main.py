@@ -971,15 +971,6 @@ def check_subprocess(record_name: str, record_url: str, ffmpeg_command: list, sa
     if seg_recording and dm_base and not (danmaku_key and seg_video):
         dm_base = align_danmaku_with_video(str(save_file_path), dm_base)
     if return_code == 0:
-        if converts_to_mp4 and save_type == 'TS':
-            if split_video_by_time:
-                file_paths = utils.get_file_paths(os.path.dirname(save_file_path))
-                prefix = segment_prefix(save_file_path)
-                for path in file_paths:
-                    if prefix in path:
-                        threading.Thread(target=converts_mp4, args=(path, delete_origin_file)).start()
-            else:
-                threading.Thread(target=converts_mp4, args=(save_file_path, delete_origin_file)).start()
         print(f"\n{record_name} {stop_time} 直播录制完成\n")
 
         if script_command:
@@ -1009,6 +1000,19 @@ def check_subprocess(record_name: str, record_url: str, ffmpeg_command: list, sa
             f"\n{record_name} {stop_time} 直播流卡住，已结束本段（会自动重新取流续录）\n", color_obj.YELLOW)
     else:
         color_obj.print_colored(f"\n{record_name} {stop_time} 直播录制出错,返回码: {return_code}\n", color_obj.RED)
+
+    # 只要是 TS 录的、开了自动转 mp4，不管怎么结束（正常下播 / 卡死 / 出错 / 被停）
+    # 都把已经落盘的片段转成 mp4 再删掉 ts —— 以前只在 return_code == 0 时转，
+    # 异常结束的场次就留下了没人管的 .ts。
+    if converts_to_mp4 and save_type == 'TS':
+        if split_video_by_time:
+            file_paths = utils.get_file_paths(os.path.dirname(save_file_path))
+            prefix = segment_prefix(save_file_path)
+            for path in file_paths:
+                if prefix in path and path.lower().endswith('.ts'):
+                    threading.Thread(target=converts_mp4, args=(path, delete_origin_file)).start()
+        else:
+            threading.Thread(target=converts_mp4, args=(save_file_path, delete_origin_file)).start()
 
     recording.discard(record_name)
     ui_mark(record_url, status='live', name=record_name, file='')
@@ -1835,12 +1839,20 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                     only_audio_record = True
 
                                 record_save_type = video_save_type
+                                record_h265 = False
 
                                 if is_flv_preferred_platform(record_url) and port_info.get('flv_url'):
                                     codec = utils.get_query_params(port_info['flv_url'], "codec")
                                     if codec and codec[0] == 'h265':
-                                        logger.warning("FLV is not supported for h265 codec, use TS format instead")
-                                        record_save_type = "TS"
+                                        if record_save_type == "MP4":
+                                            # 抖音/TikTok 的 H265 流走 HLS 源，本来会被降级成 TS 再事后转封
+                                            # 装；MP4 容器本身支持 H265（hev1），直接录成 MP4 更省事，
+                                            # 也不会因为异常结束留下转不掉的 ts。
+                                            logger.info("H265 流直接以 MP4 格式录制")
+                                            record_h265 = True
+                                        else:
+                                            logger.warning("FLV is not supported for h265 codec, use TS format instead")
+                                            record_save_type = "TS"
 
                                 if only_audio_record or any(i in record_save_type for i in ['MP3', 'M4A']):
                                     try:
@@ -2116,8 +2128,11 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                                 "-segment_format", "mp4",
                                                 "-reset_timestamps", "1",
                                                 "-movflags", "+frag_keyframe+empty_moov",
-                                                save_file_path,
                                             ]
+                                            if record_h265:
+                                                # Apple 生态只认 hvc1 标签，ffmpeg 默认写 hev1
+                                                command += ["-tag:v", "hvc1"]
+                                            command.append(save_file_path)
 
                                         else:
                                             command = [
@@ -2125,8 +2140,10 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                                 "-c:v", "copy",
                                                 "-c:a", "copy",
                                                 "-f", "mp4",
-                                                save_file_path,
                                             ]
+                                            if record_h265:
+                                                command += ["-tag:v", "hvc1"]
+                                            command.append(save_file_path)
 
                                         ffmpeg_command.extend(command)
                                         comment_end = check_subprocess(
