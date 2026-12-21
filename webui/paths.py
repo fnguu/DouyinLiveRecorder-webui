@@ -129,6 +129,19 @@ PLATFORM_MAP = {
 }
 
 
+def platform_folder(platform: str) -> str:
+    """主播所属平台对应的录像一级目录名。
+
+    录制器按「平台+直播」建一级目录（抖音直播 / B站直播 / 微博直播 ...），
+    主播列表里存的 platform 是短名（抖音 / B站 / 微博），这里补成目录名。
+    未知平台返回空串，调用方不按目录过滤。
+    """
+    p = (platform or '').strip()
+    if not p or p == '其他':
+        return ''
+    return p if p.endswith('直播') else p + '直播'
+
+
 def detect_platform(url: str) -> str:
     host = norm_url(url).split('/')[0]
     for key, name in PLATFORM_MAP.items():

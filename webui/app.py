@@ -24,7 +24,8 @@ from . import version as webui_version
 from . import media
 from .config_io import read_ini
 from .migrate import repair_config
-from .paths import BASE_DIR, CONFIG_FILE, STATIC_DIR, ensure_dirs, norm_url
+from .paths import (BASE_DIR, CONFIG_FILE, STATIC_DIR, detect_platform, ensure_dirs,
+                    norm_url, platform_folder)
 from .runtime import (assets_for_names, cached_live_by_name, clean_anchor_name, disk_info,
                        files_for_names, latest_live_by_name, read_runtime, recent_files, tail_log,
                        thread_map)
@@ -452,8 +453,11 @@ def anchor_files(anchor_id: str):
     if current and current not in names:
         names.append(current)
 
-    items = files_for_names(names)
-    assets = assets_for_names(names)
+    # 同名主播可能同时挂在多个平台（抖音、B站各一个），录像只在各自平台目录下，
+    # 按平台一级目录过滤，避免点 B 站那栏却列出抖音的录像
+    folder = platform_folder(anchor.get('platform') or detect_platform(anchor.get('url') or ''))
+    items = files_for_names(names, folder=folder)
+    assets = assets_for_names(names, folder=folder)
     return {
         'anchor': _state_of(anchor, tm),
         'names': names,

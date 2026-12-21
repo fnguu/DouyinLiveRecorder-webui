@@ -207,8 +207,11 @@ def _iter_assets(max_depth: int = 3):
             yield p, n, st
 
 
-def assets_for_names(names, limit: int = 200) -> list:
-    """某个主播的弹幕/字幕文件（srt / ass / jsonl）。"""
+def assets_for_names(names, limit: int = 200, folder: str = '') -> list:
+    """某个主播的弹幕/字幕文件（srt / ass / jsonl）。
+
+    folder 非空时只认该一级目录（如「B站直播」）下的文件，避免同名主播跨平台串台。
+    """
     keys = []
     for n in names or []:
         k = clean_anchor_name(n)
@@ -219,6 +222,9 @@ def assets_for_names(names, limit: int = 200) -> list:
 
     matched = []
     for p, n, st in _iter_assets():
+        rel = os.path.relpath(p, DEFAULT_DOWNLOAD_DIR).replace('\\', '/')
+        if folder and not rel.startswith(folder + '/'):
+            continue
         dir_name = clean_anchor_name(os.path.basename(os.path.dirname(p)) or '')
         base = n
         for ext in SUBTITLE_EXTS:
@@ -245,8 +251,11 @@ def assets_for_names(names, limit: int = 200) -> list:
     return matched[:limit]
 
 
-def files_for_names(names, limit: int = 400) -> list:
-    """找出属于某个主播的录像：目录名匹配，或文件名以「主播名_」开头。"""
+def files_for_names(names, limit: int = 400, folder: str = '') -> list:
+    """找出属于某个主播的录像：目录名匹配，或文件名以「主播名_」开头。
+
+    folder 非空时只认该一级目录（如「B站直播」）下的文件，避免同名主播跨平台串台。
+    """
     keys = []
     for n in names or []:
         k = clean_anchor_name(n)
@@ -257,6 +266,9 @@ def files_for_names(names, limit: int = 400) -> list:
 
     matched = []
     for p, n, st in _iter_media():
+        rel = os.path.relpath(p, DEFAULT_DOWNLOAD_DIR).replace('\\', '/')
+        if folder and not rel.startswith(folder + '/'):
+            continue
         dir_name = clean_anchor_name(os.path.basename(os.path.dirname(p)) or '')
         stem = clean_anchor_name(os.path.splitext(n)[0])
         hit = dir_name in keys or any(
