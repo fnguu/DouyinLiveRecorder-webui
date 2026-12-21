@@ -119,6 +119,60 @@ def _iter_media(max_depth: int = 3):
             yield p, n, st
 
 
+MEDIA_TS_RE = re.compile(
+    r'^(?P<name>.+?)_(?P<date>\d{4}-\d{2}-\d{2})_(?P<time>\d{2}-\d{2}-\d{2})'
+    r'(?:_(?:\d{2,4}|%03d))?$')
+
+# 磁盘上最新录像的扫描结果缓存：{主播名(小写): 'YYYY-MM-DD HH:MM'}
+# 遍历录像目录在 NAS 上可能要好几秒，所以只在后台线程里定时重扫，
+# 请求路径只读缓存，不卡界面。
+_DISK_LIVE_CACHE = {'ts': 0.0, 'map': {}}
+DISK_LIVE_TTL = 300.0
+
+
+def _live_stamp(p: str, name: str, mtime: float) -> tuple:
+    """从一个录像文件推出 (名字, 直播时间)。优先文件名里的开始时间，老文件退回 mtime。"""
+    stem = os.path.splitext(name)[0]
+    m = MEDIA_TS_RE.match(stem)
+    if m:
+        hhmm = m.group('time')[:5].replace('-', ':')
+        return m.group('name'), f"{m.group('date')} {hhmm}"
+    return stem, time.strftime('%Y-%m-%d %H:%M', time.localtime(mtime))
+
+
+def _scan_latest_live() -> dict:
+    result: dict = {}
+    for p, n, st in _iter_media():
+        stem, stamp = _live_stamp(p, n, st.st_mtime)
+        for raw in (stem, os.path.basename(os.path.dirname(p))):
+            key = clean_anchor_name(raw).lower()
+            if key and stamp > result.get(key, ''):
+                result[key] = stamp
+    _DISK_LIVE_CACHE.update(ts=time.time(), map=result)
+    return result
+
+
+def latest_live_by_name(max_age: float = DISK_LIVE_TTL) -> dict:
+    """从录像目录推出每个主播最近一次直播时间：{小写名字: 'YYYY-MM-DD HH:MM'}。
+
+    文件名里的时间戳是该场开始时间；同时把所在文件夹名也记进去，
+    这样按标题命名、或录制器抓到不同昵称时也能靠目录对上。
+    缓存过期才重扫（较慢），适合后台线程调用。
+    """
+    cached = _DISK_LIVE_CACHE['map']
+    if cached and time.time() - _DISK_LIVE_CACHE['ts'] < max_age:
+        return cached
+    return _scan_latest_live()
+
+
+def cached_live_by_name() -> dict:
+    """不阻塞：有缓存就用（即便有点旧，后台会持续刷新），没有才扫一次。"""
+    cached = _DISK_LIVE_CACHE['map']
+    if cached:
+        return cached
+    return _scan_latest_live()
+
+
 def recent_files(limit: int = 8) -> list:
     """最近生成的录像文件，用于首页概览。"""
     files = []

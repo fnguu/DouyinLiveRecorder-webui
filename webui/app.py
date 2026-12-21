@@ -8,6 +8,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import threading
 import time
 from typing import Any, Dict, List, Optional
 
@@ -24,8 +25,9 @@ from . import media
 from .config_io import read_ini
 from .migrate import repair_config
 from .paths import BASE_DIR, CONFIG_FILE, STATIC_DIR, ensure_dirs, norm_url
-from .runtime import (assets_for_names, disk_info, files_for_names, read_runtime,
-                       recent_files, tail_log, thread_map)
+from .runtime import (assets_for_names, cached_live_by_name, clean_anchor_name, disk_info,
+                       files_for_names, latest_live_by_name, read_runtime, recent_files, tail_log,
+                       thread_map)
 from .schema import build_schema, save_settings
 
 ensure_dirs()
@@ -349,24 +351,65 @@ def summary():
 _LIVE_TOUCH: Dict[str, float] = {}
 
 
+_LIVE_STATES = ('live', 'recording')
+
+
+def _anchor_live_names(anchor: dict, thread: dict | None = None) -> List[str]:
+    """一个主播可能出现过的名字：列表里登记的名字 + 录制器抓到的昵称。"""
+    names = [anchor.get('name') or '']
+    tname = re.sub(r'^序号\d+\s*', '', str((thread or {}).get('name') or '').strip())
+    if tname:
+        names.append(tname)
+    return names
+
+
 def _touch_last_live(state: dict, tm: dict) -> None:
-    """主播正在直播/录制时记录时间，节流 120 秒，避免频繁写盘。"""
+    """刷新每个主播的「最后直播时间」。
+
+    三个来源取最新：已保存的值、录制进程当前状态（直播/录制中就记「现在」，
+    按主播节流 120 秒避免频繁写盘）、录像目录里最新一场的开始时间。
+    以前只靠第一个来源，浏览器没开着页面时没人调 /api/anchors，时间就停住了；
+    现在还会由后台线程定时刷新，且磁盘上的录像能把漏掉的场次补回来。
+    """
     now = time.time()
+    stamp_now = time.strftime('%Y-%m-%d %H:%M', time.localtime(now))
+    disk = cached_live_by_name()
     changed = False
     for a in state['anchors']:
+        newest = a.get('last_live_at') or ''
         t = tm.get(norm_url(a['url']))
-        if not t or t.get('status') not in ('live', 'recording'):
-            continue
-        if now - _LIVE_TOUCH.get(a['id'], 0) < 120:
-            continue
-        a['last_live_at'] = time.strftime('%Y-%m-%d %H:%M', time.localtime())
-        _LIVE_TOUCH[a['id']] = now
-        changed = True
+        if t and t.get('status') in _LIVE_STATES:
+            if now - _LIVE_TOUCH.get(a['id'], 0) >= 120:
+                _LIVE_TOUCH[a['id']] = now
+                if stamp_now > newest:
+                    newest = stamp_now
+        for nm in _anchor_live_names(a, t):
+            key = clean_anchor_name(nm).lower()
+            if key and disk.get(key, '') > newest:
+                newest = disk[key]
+        if newest != (a.get('last_live_at') or ''):
+            a['last_live_at'] = newest
+            changed = True
     if changed:
         anchors_mod.save_state(state)
 
 
-_LIVE_STATES = ('live', 'recording')
+def _refresh_live_history() -> None:
+    """后台刷新一次：不依赖有没有人打开页面。"""
+    try:
+        latest_live_by_name()   # 缓存过期才重扫录像目录
+        state = anchors_mod.sync_from_file()
+        rt = read_runtime(force=True)
+        tm = {norm_url(t.get('url') or ''): t for t in rt.get('threads', []) if t.get('url')}
+        _touch_last_live(state, tm)
+    except Exception:
+        pass
+
+
+def _live_history_loop() -> None:
+    while True:
+        _refresh_live_history()
+        time.sleep(30)
 
 
 def _display_order(items: List[dict]) -> List[dict]:
@@ -680,6 +723,13 @@ try:
     cookie_health.start_background()
 except Exception as _exc:  # pragma: no cover
     print(f'[webui] Cookie 定时检查未启动: {_exc}', flush=True)
+
+# 「最后直播时间」也由后台自己刷：录制进程在直播/录制时记当前时间，
+# 录像目录里新出现的文件补上页面没开着时漏掉的场次。
+try:
+    threading.Thread(target=_live_history_loop, name='webui-live-history', daemon=True).start()
+except Exception as _exc:  # pragma: no cover
+    print(f'[webui] 最后直播时间后台刷新未启动: {_exc}', flush=True)
 
 app.mount('/static', StaticFiles(directory=STATIC_DIR), name='static')
 
