@@ -142,6 +142,28 @@ def platform_folder(platform: str) -> str:
     return p if p.endswith('直播') else p + '直播'
 
 
+def room_ids_from_url(url: str) -> set:
+    """从直播间地址里提取可能出现在录像 XML 里的房间号。
+
+    B 站长地址（live.bilibili.com/1940897822）就是真实房间号；
+    抖音地址里的是 web_rid（如 /84858341923），内网 room_id 需要靠
+    anchor 上另存的 room_id 字段补；短链/别名地址提取不到就返回空集合。
+    """
+    s = (url or '').strip()
+    ids = set()
+    m = re.search(r'bilibili\.com/(?:blanc/)?(\d+)', s, re.I)
+    if m:
+        ids.add(m.group(1))
+    m = re.search(r'douyin\.com/(\d+)', s, re.I)
+    if m:
+        ids.add(m.group(1))
+    if not ids:
+        tail = s.split('?')[0].split('#')[0].rstrip('/').rsplit('/', 1)[-1]
+        if tail.isdigit():
+            ids.add(tail)
+    return ids
+
+
 def detect_platform(url: str) -> str:
     host = norm_url(url).split('/')[0]
     for key, name in PLATFORM_MAP.items():

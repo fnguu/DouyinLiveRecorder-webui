@@ -14,7 +14,8 @@ import uuid
 from datetime import datetime
 
 from .config_io import _backup, _read_lines, _write_lines, _LOCK
-from .paths import STATE_FILE, URL_CONFIG_FILE, build_url_line, detect_platform, norm_url, split_url_line
+from .paths import (STATE_FILE, URL_CONFIG_FILE, build_url_line, detect_platform, norm_url,
+                    platform_folder, split_url_line)
 
 _STATE_LOCK = threading.RLock()
 _OP_LOCK = threading.RLock()
@@ -220,6 +221,41 @@ def repair_cross_platform_last_live() -> list:
             })
             a['last_live_at'] = ''
     state['migrations'] = sorted(done | {'cross_platform_last_live'})
+    save_state(state)
+    return cleared
+
+
+@_locked
+def repair_same_platform_dup_last_live() -> list:
+    """一次性清理：同平台有多个同名主播时，按目录名/文件名推出来的「最后直播时间」
+    会被抬手分给每一个同名号（如三个 B 站「人人欺」都显示开播）。
+
+    清掉这些同名组的 last_live_at，之后平台+房间号感知的刷新逻辑会用录像 xml 里
+    的 roomid 认领到真正开播的那个号，认不出来的保持为空。只跑一次（migrations 标记）。
+    """
+    state = sync_from_file()
+    done = set(state.get('migrations') or [])
+    if 'same_platform_dup_live' in done:
+        return []
+    counts: dict = {}
+    for a in state.get('anchors', []):
+        nm = (a.get('name') or '').strip().lower()
+        pl = platform_folder(a.get('platform') or detect_platform(a.get('url') or '')).lower()
+        if nm and pl:
+            counts[(pl, nm)] = counts.get((pl, nm), 0) + 1
+    dup = {k for k, n in counts.items() if n > 1}
+    cleared = []
+    for a in state.get('anchors', []):
+        nm = (a.get('name') or '').strip().lower()
+        pl = platform_folder(a.get('platform') or detect_platform(a.get('url') or '')).lower()
+        if (pl, nm) in dup and a.get('last_live_at'):
+            cleared.append({
+                'id': a.get('id'), 'name': a.get('name'),
+                'platform': a.get('platform'), 'url': a.get('url'),
+                'was': a.get('last_live_at'),
+            })
+            a['last_live_at'] = ''
+    state['migrations'] = sorted(done | {'same_platform_dup_live'})
     save_state(state)
     return cleared
 

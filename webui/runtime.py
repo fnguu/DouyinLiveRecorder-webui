@@ -123,13 +123,17 @@ MEDIA_TS_RE = re.compile(
     r'^(?P<name>.+?)_(?P<date>\d{4}-\d{2}-\d{2})_(?P<time>\d{2}-\d{2}-\d{2})'
     r'(?:_(?:\d{2,4}|%03d))?$')
 
-# 磁盘上最新录像的扫描结果缓存：{平台目录(小写): {主播名(小写): 'YYYY-MM-DD HH:MM'}}
-# 按平台目录分开存，否则同名的两个主播（抖音 + B站各一个）会互相串时间：
-# B站主播从没播过，却因为抖音录了像而显示「今天开播」。
+# 磁盘上最新录像的扫描结果缓存。
+# 结构：{'by_name': {平台目录(小写): {主播名(小写): 'YYYY-MM-DD HH:MM'}},
+#        'by_room': {平台目录(小写): {主播名(小写): {房间号: 'YYYY-MM-DD HH:MM'}}}}
+# 按平台目录分开存，否则同名主播（抖音 + B站、或同平台多个同名号）会互相串时间。
+# 同平台还有多个同名号时，光靠名字分不出是哪一间在直播，改看同场录像旁
+# .xml 里的 RecordInfo/@roomid 认领（只对这类同名组去读 xml，其它不读）。
 # 遍历录像目录在 NAS 上可能要好几秒，所以只在后台线程里定时重扫，
 # 请求路径只读缓存，不卡界面。
-_DISK_LIVE_CACHE = {'ts': 0.0, 'map': {}}
+_DISK_LIVE_CACHE = {'ts': 0.0, 'sig': frozenset(), 'map': None}
 DISK_LIVE_TTL = 300.0
+XML_ROOM_RE = re.compile(r'roomid="([^"]+)"|<chatid>\s*(\d+)\s*</chatid>')
 
 
 def _live_stamp(p: str, name: str, mtime: float) -> tuple:
@@ -142,41 +146,83 @@ def _live_stamp(p: str, name: str, mtime: float) -> tuple:
     return stem, time.strftime('%Y-%m-%d %H:%M', time.localtime(mtime))
 
 
-def _scan_latest_live() -> dict:
-    result: dict = {}
+def _xml_room_id(path: str) -> str:
+    """读录像同名 xml 头部里的房间号（RecordInfo@roomid 或 chatid）。"""
+    try:
+        with open(path, 'r', encoding='utf-8', errors='replace') as f:
+            head = f.read(4096)
+    except OSError:
+        return ''
+    m = XML_ROOM_RE.search(head)
+    if not m:
+        return ''
+    return (m.group(1) or m.group(2) or '').strip()
+
+
+def _scan_latest_live(ambiguous=frozenset()) -> dict:
+    by_name: dict = {}
+    by_room: dict = {}
     for p, n, st in _iter_media():
         stem, stamp = _live_stamp(p, n, st.st_mtime)
         rel = os.path.relpath(p, DEFAULT_DOWNLOAD_DIR).replace('\\', '/')
         top = rel.split('/', 1)[0].lower() if '/' in rel else ''
-        bucket = result.setdefault(top, {})
+        bucket = by_name.setdefault(top, {})
+        keys = []
         for raw in (stem, os.path.basename(os.path.dirname(p))):
             key = clean_anchor_name(raw).lower()
-            if key and stamp > bucket.get(key, ''):
+            if key and key not in keys:
+                keys.append(key)
+        for key in keys:
+            if stamp > bucket.get(key, ''):
                 bucket[key] = stamp
-    _DISK_LIVE_CACHE.update(ts=time.time(), map=result)
-    return result
+        if not ambiguous or not any((top, k) in ambiguous for k in keys):
+            continue
+        base = os.path.splitext(n)[0]
+        folder = os.path.dirname(p)
+        room = ''
+        for cand in (base + '.xml', base + '.danmaku.xml'):
+            xp = os.path.join(folder, cand)
+            if os.path.exists(xp):
+                room = _xml_room_id(xp)
+                if room:
+                    break
+        if not room:
+            continue
+        for key in keys:
+            if (top, key) in ambiguous:
+                rooms = by_room.setdefault(top, {}).setdefault(key, {})
+                if stamp > rooms.get(room, ''):
+                    rooms[room] = stamp
+    return {'by_name': by_name, 'by_room': by_room}
 
 
-def latest_live_by_name(max_age: float = DISK_LIVE_TTL) -> dict:
+def latest_live_by_name(ambiguous=None, max_age: float = DISK_LIVE_TTL) -> dict:
     """从录像目录推出每个平台下每个主播最近一次直播时间。
 
-    返回 {平台目录名(小写，如 '抖音直播'): {主播名(小写): 'YYYY-MM-DD HH:MM'}}。
-    文件名里的时间戳是该场开始时间；同时把所在文件夹名也记进去，
-    这样按标题命名、或录制器抓到不同昵称时也能靠目录对上。
+    ambiguous 是同平台同名的 (平台目录, 主播名) 小写集合，传入后会额外读这些组
+    录像 xml 里的 roomid，生成 by_room 按房间号认领。
     缓存过期才重扫（较慢），适合后台线程调用。
     """
-    cached = _DISK_LIVE_CACHE['map']
-    if cached and time.time() - _DISK_LIVE_CACHE['ts'] < max_age:
-        return cached
-    return _scan_latest_live()
+    sig = frozenset(ambiguous or ())
+    cache = _DISK_LIVE_CACHE
+    data = cache['map']
+    if data is not None and cache['sig'] == sig and time.time() - cache['ts'] < max_age:
+        return data
+    data = _scan_latest_live(sig)
+    _DISK_LIVE_CACHE.update(ts=time.time(), sig=sig, map=data)
+    return data
 
 
-def cached_live_by_name() -> dict:
-    """不阻塞：有缓存就用（即便有点旧，后台会持续刷新），没有才扫一次。"""
-    cached = _DISK_LIVE_CACHE['map']
-    if cached:
-        return cached
-    return _scan_latest_live()
+def cached_live_by_name(ambiguous=None) -> dict:
+    """不阻塞：缓存签名一致就直接用；同名组变化（很少见）或还没扫过才重扫。"""
+    sig = frozenset(ambiguous or ())
+    cache = _DISK_LIVE_CACHE
+    data = cache['map']
+    if data is not None and cache['sig'] == sig:
+        return data
+    data = _scan_latest_live(sig)
+    _DISK_LIVE_CACHE.update(ts=time.time(), sig=sig, map=data)
+    return data
 
 
 def recent_files(limit: int = 8) -> list:

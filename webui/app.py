@@ -25,7 +25,7 @@ from . import media
 from .config_io import read_ini
 from .migrate import repair_config
 from .paths import (BASE_DIR, CONFIG_FILE, STATIC_DIR, detect_platform, ensure_dirs,
-                    norm_url, platform_folder)
+                    norm_url, platform_folder, room_ids_from_url)
 from .runtime import (assets_for_names, cached_live_by_name, clean_anchor_name, disk_info,
                        files_for_names, latest_live_by_name, read_runtime, recent_files, tail_log,
                        thread_map)
@@ -47,13 +47,16 @@ except Exception as _exc:  # pragma: no cover
 
 # 同名跨平台主播的「最后直播时间」曾被按名字汇总的录像时间串台（B站显示抖音的开播时间），
 # 启动时清一次，之后由平台感知的刷新逻辑按各自平台重新算。
-try:
-    _cleared_live = anchors_mod.repair_cross_platform_last_live()
-    if _cleared_live:
-        _desc = ', '.join(f"{c.get('platform')}:{c.get('name')}({c.get('was')})" for c in _cleared_live)
-        print(f'[webui] 已清理同名跨平台主播串台的最后直播时间 {len(_cleared_live)} 个: {_desc}', flush=True)
-except Exception as _exc:  # pragma: no cover
-    print(f'[webui] 最后直播时间迁移跳过: {_exc}', flush=True)
+for _fn_name in ('repair_cross_platform_last_live', 'repair_same_platform_dup_last_live'):
+    try:
+        _cleared_live = getattr(anchors_mod, _fn_name)()
+        if _cleared_live:
+            _desc = ', '.join(
+                f"{c.get('platform')}:{c.get('name')}({c.get('url', '')[-10:]}, {c.get('was')})"
+                for c in _cleared_live)
+            print(f'[webui] {_fn_name} 清理串台的最后直播时间 {len(_cleared_live)} 个: {_desc}', flush=True)
+    except Exception as _exc:  # pragma: no cover
+        print(f'[webui] 最后直播时间迁移跳过（{_fn_name}）: {_exc}', flush=True)
 
 app = FastAPI(title='DouyinLiveRecorder WebUI', docs_url='/api/docs', openapi_url='/api/openapi.json')
 
@@ -374,6 +377,25 @@ def _anchor_live_names(anchor: dict, thread: dict | None = None) -> List[str]:
     return names
 
 
+def _platform_of(anchor: dict) -> str:
+    """主播所在平台的一级目录名（小写），用于和录像目录对应。"""
+    return platform_folder(anchor.get('platform') or detect_platform(anchor.get('url') or '')).lower()
+
+
+def _ambiguous_live_groups(state: dict) -> set:
+    """同平台同名的主播组 (平台目录小写, 主播名小写)。
+
+    录像目录只按主播名建，同平台还有第二个同名号时，光看目录分不出是哪一间在播。
+    """
+    counts: Dict[tuple, int] = {}
+    for a in state.get('anchors', []):
+        nm = clean_anchor_name(a.get('name') or '').lower()
+        folder = _platform_of(a)
+        if nm and folder:
+            counts[(folder, nm)] = counts.get((folder, nm), 0) + 1
+    return {k for k, n in counts.items() if n > 1}
+
+
 def _touch_last_live(state: dict, tm: dict) -> None:
     """刷新每个主播的「最后直播时间」。
 
@@ -381,10 +403,16 @@ def _touch_last_live(state: dict, tm: dict) -> None:
     按主播节流 120 秒避免频繁写盘）、录像目录里最新一场的开始时间。
     以前只靠第一个来源，浏览器没开着页面时没人调 /api/anchors，时间就停住了；
     现在还会由后台线程定时刷新，且磁盘上的录像能把漏掉的场次补回来。
+
+    录像时间按平台目录分别取；同平台还有多个同名号时再按录像 xml 里的
+    房间号认领，认不出来的不硬算，避免「一个号开播、几个同名号都显示开播」。
     """
     now = time.time()
     stamp_now = time.strftime('%Y-%m-%d %H:%M', time.localtime(now))
-    disk = cached_live_by_name()
+    ambiguous = _ambiguous_live_groups(state)
+    disk = cached_live_by_name(ambiguous)
+    by_name_all = disk.get('by_name') or {}
+    by_room_all = disk.get('by_room') or {}
     changed = False
     for a in state['anchors']:
         newest = a.get('last_live_at') or ''
@@ -394,20 +422,37 @@ def _touch_last_live(state: dict, tm: dict) -> None:
                 _LIVE_TOUCH[a['id']] = now
                 if stamp_now > newest:
                     newest = stamp_now
-        # 录像时间按平台目录分开取：同名主播在 B站/抖音各有一个时互不串台
-        folder = platform_folder(a.get('platform') or detect_platform(a.get('url') or '')).lower()
-        bucket = disk.get(folder) if folder else None
-        for nm in _anchor_live_names(a, t):
-            key = clean_anchor_name(nm).lower()
-            if not key:
-                continue
-            if folder:
-                stamp = (bucket or {}).get(key, '')
+        folder = _platform_of(a)
+        names = _anchor_live_names(a, t)
+        primary = clean_anchor_name(a.get('name') or '').lower()
+        if folder:
+            if (folder, primary) in ambiguous:
+                # 同平台同名：用房间号对录像 XML 的 roomid
+                rooms = (by_room_all.get(folder) or {}).get(primary, {})
+                room_ids = room_ids_from_url(a.get('url') or '')
+                extra = str(a.get('room_id') or '').strip()
+                if extra:
+                    room_ids.add(extra)
+                stamps = [rooms[rid] for rid in room_ids if rooms.get(rid)]
+                if stamps:
+                    stamp = max(stamps)
+                    if stamp > newest:
+                        newest = stamp
             else:
-                # 平台识别不出来时才退回跨目录取最新
-                stamp = max((b.get(key, '') for b in disk.values()), default='')
-            if stamp > newest:
-                newest = stamp
+                bucket = by_name_all.get(folder) or {}
+                for nm in names:
+                    key = clean_anchor_name(nm).lower()
+                    if key:
+                        stamp = bucket.get(key, '')
+                        if stamp > newest:
+                            newest = stamp
+        else:
+            # 平台识别不出来时才退回跨目录取最新
+            for nm in names:
+                key = clean_anchor_name(nm).lower()
+                stamp = max((b.get(key, '') for b in by_name_all.values()), default='') if key else ''
+                if stamp > newest:
+                    newest = stamp
         if newest != (a.get('last_live_at') or ''):
             a['last_live_at'] = newest
             changed = True
@@ -418,8 +463,9 @@ def _touch_last_live(state: dict, tm: dict) -> None:
 def _refresh_live_history() -> None:
     """后台刷新一次：不依赖有没有人打开页面。"""
     try:
-        latest_live_by_name()   # 缓存过期才重扫录像目录
         state = anchors_mod.sync_from_file()
+        ambiguous = _ambiguous_live_groups(state)
+        latest_live_by_name(ambiguous)   # 缓存过期才重扫录像目录
         rt = read_runtime(force=True)
         tm = {norm_url(t.get('url') or ''): t for t in rt.get('threads', []) if t.get('url')}
         _touch_last_live(state, tm)
