@@ -45,6 +45,16 @@ try:
 except Exception as _exc:  # pragma: no cover
     print(f'[webui] 配置文件修复跳过: {_exc}', flush=True)
 
+# 同名跨平台主播的「最后直播时间」曾被按名字汇总的录像时间串台（B站显示抖音的开播时间），
+# 启动时清一次，之后由平台感知的刷新逻辑按各自平台重新算。
+try:
+    _cleared_live = anchors_mod.repair_cross_platform_last_live()
+    if _cleared_live:
+        _desc = ', '.join(f"{c.get('platform')}:{c.get('name')}({c.get('was')})" for c in _cleared_live)
+        print(f'[webui] 已清理同名跨平台主播串台的最后直播时间 {len(_cleared_live)} 个: {_desc}', flush=True)
+except Exception as _exc:  # pragma: no cover
+    print(f'[webui] 最后直播时间迁移跳过: {_exc}', flush=True)
+
 app = FastAPI(title='DouyinLiveRecorder WebUI', docs_url='/api/docs', openapi_url='/api/openapi.json')
 
 # 兼容旧的单密码模式：设置了该环境变量时，HTTP Basic 仍可直接访问 API（供脚本/旧集成使用），
@@ -384,10 +394,20 @@ def _touch_last_live(state: dict, tm: dict) -> None:
                 _LIVE_TOUCH[a['id']] = now
                 if stamp_now > newest:
                     newest = stamp_now
+        # 录像时间按平台目录分开取：同名主播在 B站/抖音各有一个时互不串台
+        folder = platform_folder(a.get('platform') or detect_platform(a.get('url') or '')).lower()
+        bucket = disk.get(folder) if folder else None
         for nm in _anchor_live_names(a, t):
             key = clean_anchor_name(nm).lower()
-            if key and disk.get(key, '') > newest:
-                newest = disk[key]
+            if not key:
+                continue
+            if folder:
+                stamp = (bucket or {}).get(key, '')
+            else:
+                # 平台识别不出来时才退回跨目录取最新
+                stamp = max((b.get(key, '') for b in disk.values()), default='')
+            if stamp > newest:
+                newest = stamp
         if newest != (a.get('last_live_at') or ''):
             a['last_live_at'] = newest
             changed = True

@@ -191,6 +191,40 @@ def list_anchors() -> list:
 
 
 @_locked
+def repair_cross_platform_last_live() -> list:
+    """一次性清理：同名主播跨平台的「最后直播时间」曾被按名字汇总的录像时间污染。
+
+    例如「王六堡」在抖音和 B站各挂了一个，B站从没开播过，却因为磁盘上有抖音的
+    录像而显示今天开播了。清掉同名跨平台主播的 last_live_at，之后平台感知的刷新
+    逻辑会按各自平台的录像/实时状态重新算出正确时间。只跑一次，用 state 里的
+    migrations 标记，避免以后把正常时间反复清掉。
+    """
+    state = sync_from_file()
+    done = set(state.get('migrations') or [])
+    if 'cross_platform_last_live' in done:
+        return []
+    platforms: dict = {}
+    for a in state.get('anchors', []):
+        nm = (a.get('name') or '').strip().lower()
+        pl = a.get('platform') or detect_platform(a.get('url') or '')
+        if nm:
+            platforms.setdefault(nm, set()).add(pl)
+    dup = {nm for nm, plats in platforms.items() if len(plats) > 1}
+    cleared = []
+    for a in state.get('anchors', []):
+        nm = (a.get('name') or '').strip().lower()
+        if nm in dup and a.get('last_live_at'):
+            cleared.append({
+                'id': a.get('id'), 'name': a.get('name'),
+                'platform': a.get('platform'), 'was': a.get('last_live_at'),
+            })
+            a['last_live_at'] = ''
+    state['migrations'] = sorted(done | {'cross_platform_last_live'})
+    save_state(state)
+    return cleared
+
+
+@_locked
 def add_anchor(url: str, name: str = '', quality: str = '', enabled: bool = True,
                notify: bool = True, note: str = '', danmaku: bool = True) -> dict:
     url = (url or '').strip()
