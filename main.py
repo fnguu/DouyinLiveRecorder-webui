@@ -507,8 +507,8 @@ SEGMENT_TIME_FMT = '%Y-%m-%d_%H-%M-%S'
 def segment_template(full_path: str, anchor_name: str, title_in_name: str, ext: str) -> str:
     """分段录制的输出模板：按「这一段的开始时间」命名（配合 ffmpeg 的 -strftime 1）。
 
-    例：Borusushi狩司司_2026-11-23_17-27-57.mp4，一小时后自动变成
-    Borusushi狩司司_2026-11-23_18-27-57.mp4，不再出现 _000/_001 这种序号。
+    例：示例主播_2026-11-23_17-27-57.mp4，一小时后自动变成
+    示例主播_2026-11-23_18-27-57.mp4，不再出现 _000/_001 这种序号。
     """
     return f"{full_path}/{anchor_name}_{title_in_name}%Y-%m-%d_%H-%M-%S.{ext}"
 
@@ -991,7 +991,7 @@ def check_subprocess(record_name: str, record_url: str, ffmpeg_command: list, sa
         create_var[subs_thread_name].start()
 
     # 直播流卡死检测：抖音的 FLV 连接会「半死」——TCP 还在、数据不再来，ffmpeg 就干等
-    # （实测兔娘 2026-11-19 那场：20:08 起一个字节没写，21:17 连接被 RST 才报 I/O error，
+    # （实测某主播 2026-11-19 那场：20:08 起一个字节没写，21:17 连接被 RST 才报 I/O error，
     #  中间 69 分钟全丢）。这里盯输出文件大小，连续 stream_stall_timeout 秒不增长就
     # 主动结束本段，让外层重新检测、开新分段继续录。
     last_size = -1

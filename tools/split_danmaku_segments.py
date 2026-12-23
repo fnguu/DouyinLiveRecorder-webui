@@ -14,8 +14,8 @@
 默认只打印计划、不动任何文件；加 --apply 才真正执行，覆盖前自动留 .bak。
 
 用法：
-    python tools/split_danmaku_segments.py L:/dlrw/downloads
-    python tools/split_danmaku_segments.py ./downloads/抖音直播/兔娘 --apply
+    python tools/split_danmaku_segments.py ./downloads
+    python tools/split_danmaku_segments.py ./downloads/抖音直播/示例主播 --apply
     python tools/split_danmaku_segments.py ./downloads --apply --ass
     python tools/split_danmaku_segments.py ./downloads --apply --no-video
 """

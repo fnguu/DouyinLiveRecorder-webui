@@ -195,7 +195,7 @@ def list_anchors() -> list:
 def repair_cross_platform_last_live() -> list:
     """一次性清理：同名主播跨平台的「最后直播时间」曾被按名字汇总的录像时间污染。
 
-    例如「王六堡」在抖音和 B站各挂了一个，B站从没开播过，却因为磁盘上有抖音的
+    例如「某个主播」在抖音和 B站各挂了一个，B站从没开播过，却因为磁盘上有抖音的
     录像而显示今天开播了。清掉同名跨平台主播的 last_live_at，之后平台感知的刷新
     逻辑会按各自平台的录像/实时状态重新算出正确时间。只跑一次，用 state 里的
     migrations 标记，避免以后把正常时间反复清掉。
@@ -228,7 +228,7 @@ def repair_cross_platform_last_live() -> list:
 @_locked
 def repair_same_platform_dup_last_live() -> list:
     """一次性清理：同平台有多个同名主播时，按目录名/文件名推出来的「最后直播时间」
-    会被抬手分给每一个同名号（如三个 B 站「人人欺」都显示开播）。
+    会被抬手分给每一个同名号（如三个 B 站「同名主播」都显示开播）。
 
     清掉这些同名组的 last_live_at，之后平台+房间号感知的刷新逻辑会用录像 xml 里
     的 roomid 认领到真正开播的那个号，认不出来的保持为空。只跑一次（migrations 标记）。

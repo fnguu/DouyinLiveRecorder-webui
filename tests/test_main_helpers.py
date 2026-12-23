@@ -55,19 +55,19 @@ class RecordTargetTests(unittest.TestCase):
     def _call(self, save_type, split, audio=False, now='2026-12-24_04-00-00',
               title='标题_', ext_now='2026-12-24_05-00-00'):
         self.ns['time'] = FakeTime(ext_now)
-        return self.prepare('/d/抖音直播/兔娘', '兔娘', title, now, save_type, split, audio=audio)
+        return self.prepare('/d/抖音直播/示例主播', '示例主播', title, now, save_type, split, audio=audio)
 
     def test_ts_split_refreshes_now_and_template(self):
         path, filename, dm, used = self._call('TS', True)
-        self.assertEqual(path, '/d/抖音直播/兔娘/兔娘_标题_%Y-%m-%d_%H-%M-%S.ts')
-        self.assertEqual(filename, '兔娘_标题_2026-12-24_05-00-00.ts')
-        self.assertEqual(dm, '/d/抖音直播/兔娘/兔娘_标题_2026-12-24_05-00-00.ts')
+        self.assertEqual(path, '/d/抖音直播/示例主播/示例主播_标题_%Y-%m-%d_%H-%M-%S.ts')
+        self.assertEqual(filename, '示例主播_标题_2026-12-24_05-00-00.ts')
+        self.assertEqual(dm, '/d/抖音直播/示例主播/示例主播_标题_2026-12-24_05-00-00.ts')
         self.assertEqual(used, '2026-12-24_05-00-00')
 
     def test_video_non_split_keeps_now_and_dm_base_none(self):
         path, filename, dm, used = self._call('MP4', False)
-        self.assertEqual(path, '/d/抖音直播/兔娘/兔娘_标题_2026-12-24_04-00-00.mp4')
-        self.assertEqual(filename, '兔娘_标题_2026-12-24_04-00-00.mp4')
+        self.assertEqual(path, '/d/抖音直播/示例主播/示例主播_标题_2026-12-24_04-00-00.mp4')
+        self.assertEqual(filename, '示例主播_标题_2026-12-24_04-00-00.mp4')
         self.assertIsNone(dm)
         self.assertEqual(used, '2026-12-24_04-00-00')
 
@@ -79,7 +79,7 @@ class RecordTargetTests(unittest.TestCase):
 
     def test_audio_always_refreshes_now(self):
         path, filename, dm, used = self._call('MP3音频', False, audio=True)
-        self.assertEqual(path, '/d/抖音直播/兔娘/兔娘_标题_2026-12-24_05-00-00.mp3')
+        self.assertEqual(path, '/d/抖音直播/示例主播/示例主播_标题_2026-12-24_05-00-00.mp3')
         self.assertIsNone(dm)
         self.assertEqual(used, '2026-12-24_05-00-00')
 

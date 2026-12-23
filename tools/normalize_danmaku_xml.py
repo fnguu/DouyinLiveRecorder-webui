@@ -17,7 +17,7 @@
 默认只打印计划不动文件；加 --apply 才写回，写回前自动留 .bak。
 
 用法：
-    python tools/normalize_danmaku_xml.py L:/dlrw/downloads/B站直播
+    python tools/normalize_danmaku_xml.py ./downloads/B站直播
     python tools/normalize_danmaku_xml.py 某文件.xml --apply
     python tools/normalize_danmaku_xml.py <目录> --apply --no-backup --no-dedupe-guard
 """
