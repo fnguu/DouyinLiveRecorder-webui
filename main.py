@@ -2352,7 +2352,13 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                 while x:
                     x = x - 1
                     if loop_time:
-                        print(f'\r{anchor_name}循环等待{x}秒 ', end="")
+                        if NO_CLEAR:
+                            # 容器模式：几十个线程每秒各打一条 \r 进度会把 20MB 日志几小时刷满，
+                            # 改成每分钟（倒计时跨 60 的整数倍）报一条
+                            if x % 60 == 0:
+                                print(f'{anchor_name}循环等待{x}秒', flush=True)
+                        else:
+                            print(f'\r{anchor_name}循环等待{x}秒 ', end="")
                     time.sleep(1)
                     if probe_countdown > 0:
                         probe_countdown -= 1
@@ -2362,7 +2368,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                 logger.info(f'{anchor_name} 探到已开播，提前结束等待并开始检测')
                                 x = 0
                                 break
-                if loop_time:
+                if loop_time and not NO_CLEAR:
                     print('\r检测直播间中...', end="")
         except Exception as e:
             logger.error(f"错误信息: {e} 发生错误的行数: {e.__traceback__.tb_lineno}")

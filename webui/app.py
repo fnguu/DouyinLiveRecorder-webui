@@ -27,8 +27,8 @@ from .migrate import repair_config
 from .paths import (BASE_DIR, CONFIG_FILE, STATIC_DIR, detect_platform, ensure_dirs,
                     norm_url, platform_folder, room_ids_from_url)
 from .runtime import (assets_for_names, cached_live_by_name, clean_anchor_name, disk_info,
-                       files_for_names, latest_live_by_name, read_runtime, recent_files, tail_log,
-                       thread_map)
+                       files_for_names, latest_live_by_name, read_runtime, recent_files,
+                       start_download_index_refresher, tail_log, thread_map)
 from .schema import build_schema, save_settings
 
 ensure_dirs()
@@ -800,6 +800,12 @@ try:
     threading.Thread(target=_live_history_loop, name='webui-live-history', daemon=True).start()
 except Exception as _exc:  # pragma: no cover
     print(f'[webui] 最后直播时间后台刷新未启动: {_exc}', flush=True)
+
+# 录像目录索引由后台定时重扫，概览/列表/最后直播时间都读同一份缓存
+try:
+    start_download_index_refresher()
+except Exception as _exc:  # pragma: no cover
+    print(f'[webui] 录像目录索引后台刷新未启动: {_exc}', flush=True)
 
 app.mount('/static', StaticFiles(directory=STATIC_DIR), name='static')
 

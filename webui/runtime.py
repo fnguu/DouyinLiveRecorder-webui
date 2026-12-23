@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import threading
 import time
 from collections import deque
 
@@ -101,22 +102,98 @@ def clean_anchor_name(name: str) -> str:
     return _NAME_STRIP.sub('_', name.strip()).strip('_')
 
 
-def _iter_media(max_depth: int = 3):
-    if not os.path.isdir(DEFAULT_DOWNLOAD_DIR):
-        return
-    for root, _dirs, names in os.walk(DEFAULT_DOWNLOAD_DIR):
-        depth = root[len(DEFAULT_DOWNLOAD_DIR):].count(os.sep)
-        if depth > max_depth:
-            continue
+# ---------------------------------------------------------------- 录像目录索引
+# 概览「最近文件」、主播录像/弹幕列表、最后直播时间统计原先各自 os.walk 整棵
+# downloads，NAS 上一次约 4 秒且概览每 10 秒就扫一遍。统一成一份带 TTL 的
+# 索引：扫一次同时收集媒体与字幕，后台线程定时刷新，请求只读内存立即返回。
+_DOWNLOAD_INDEX = {'root': '', 'ts': 0.0, 'media': None, 'assets': None}
+_DOWNLOAD_INDEX_LOCK = threading.RLock()
+_DOWNLOAD_INDEX_SCAN_LOCK = threading.Lock()
+_DOWNLOAD_INDEX_THREAD = None
+DOWNLOAD_INDEX_TTL = 30.0
+DOWNLOAD_INDEX_MAX_DEPTH = 3
+
+
+def _scan_download_dir(max_depth: int = DOWNLOAD_INDEX_MAX_DEPTH):
+    """遍历一次 downloads：返回 (media_entries, asset_entries)，元素为 (path, name, stat)。"""
+    media, assets = [], []
+    root = DEFAULT_DOWNLOAD_DIR
+    if not os.path.isdir(root):
+        return media, assets
+    for cur_dir, dirs, names in os.walk(root):
+        depth = cur_dir[len(root):].count(os.sep)
+        if depth >= max_depth:
+            dirs[:] = []   # 到深度上限直接剪枝，不继续往下走
         for n in names:
-            if not n.lower().endswith(MEDIA_EXTS):
+            ext = os.path.splitext(n)[1].lower()
+            if ext in MEDIA_EXTS:
+                bucket = media
+            elif ext in SUBTITLE_EXTS:
+                bucket = assets
+            else:
                 continue
-            p = os.path.join(root, n)
+            p = os.path.join(cur_dir, n)
             try:
                 st = os.stat(p)
             except OSError:
                 continue
-            yield p, n, st
+            bucket.append((p, n, st))
+    return media, assets
+
+
+def _download_index(force: bool = False):
+    """取录像目录索引 (media, assets)。TTL 内直接返回；force=True 立即重扫。"""
+    root = DEFAULT_DOWNLOAD_DIR
+    with _DOWNLOAD_INDEX_LOCK:
+        fresh = (_DOWNLOAD_INDEX['media'] is not None
+                 and _DOWNLOAD_INDEX['root'] == root
+                 and time.time() - _DOWNLOAD_INDEX['ts'] < DOWNLOAD_INDEX_TTL)
+        if fresh and not force:
+            return _DOWNLOAD_INDEX['media'], _DOWNLOAD_INDEX['assets']
+    # 同一时刻只让一个线程扫盘，其余等待后直接复用新结果
+    with _DOWNLOAD_INDEX_SCAN_LOCK:
+        with _DOWNLOAD_INDEX_LOCK:
+            fresh = (_DOWNLOAD_INDEX['media'] is not None
+                     and _DOWNLOAD_INDEX['root'] == root
+                     and time.time() - _DOWNLOAD_INDEX['ts'] < DOWNLOAD_INDEX_TTL)
+            if fresh and not force:
+                return _DOWNLOAD_INDEX['media'], _DOWNLOAD_INDEX['assets']
+        media, assets = _scan_download_dir()
+        with _DOWNLOAD_INDEX_LOCK:
+            _DOWNLOAD_INDEX.update(root=root, ts=time.time(), media=media, assets=assets)
+            return media, assets
+
+
+def invalidate_download_index() -> None:
+    """Clear the TTL so the next access rescans."""
+    with _DOWNLOAD_INDEX_LOCK:
+        _DOWNLOAD_INDEX['ts'] = 0.0
+
+
+def start_download_index_refresher(interval: float = DOWNLOAD_INDEX_TTL) -> None:
+    """Start one daemon thread that rescans downloads every interval seconds."""
+    global _DOWNLOAD_INDEX_THREAD
+    with _DOWNLOAD_INDEX_LOCK:
+        if _DOWNLOAD_INDEX_THREAD is not None and _DOWNLOAD_INDEX_THREAD.is_alive():
+            return
+
+        def _loop():
+            while True:
+                try:
+                    _download_index(force=True)
+                except Exception:
+                    pass
+                time.sleep(max(5.0, float(interval or DOWNLOAD_INDEX_TTL)))
+
+        _DOWNLOAD_INDEX_THREAD = threading.Thread(
+            target=_loop, name='webui-download-index', daemon=True)
+        _DOWNLOAD_INDEX_THREAD.start()
+
+
+def _iter_media(max_depth: int = 3):
+    """从共享索引里迭代媒体文件；max_depth 参数保留兼容，索引固定扫 3 层。"""
+    media, _assets = _download_index()
+    yield from media
 
 
 MEDIA_TS_RE = re.compile(
@@ -241,22 +318,9 @@ def recent_files(limit: int = 8) -> list:
 
 
 def _iter_assets(max_depth: int = 3):
-    """弹幕与字幕产物：与录像同目录、同名前缀。"""
-    if not os.path.isdir(DEFAULT_DOWNLOAD_DIR):
-        return
-    for root, _dirs, names in os.walk(DEFAULT_DOWNLOAD_DIR):
-        depth = root[len(DEFAULT_DOWNLOAD_DIR):].count(os.sep)
-        if depth > max_depth:
-            continue
-        for n in names:
-            if not n.lower().endswith(SUBTITLE_EXTS):
-                continue
-            p = os.path.join(root, n)
-            try:
-                st = os.stat(p)
-            except OSError:
-                continue
-            yield p, n, st
+    """弹幕与字幕产物（来自共享索引）。"""
+    _media, assets = _download_index()
+    yield from assets
 
 
 def assets_for_names(names, limit: int = 200, folder: str = '') -> list:
