@@ -1838,7 +1838,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                 if platform in only_audio_platform_list:
                                     only_audio_record = True
 
-                                record_save_type = video_save_type
+                                record_save_type = normalize_save_type(video_save_type)
                                 record_h265 = False
 
                                 if is_flv_preferred_platform(record_url) and port_info.get('flv_url'):
@@ -2476,6 +2476,21 @@ def read_max_lines_setting(config_parser: configparser.RawConfigParser) -> int:
     return 0
 
 
+SAVE_TYPE_VALUES = ("FLV", "MKV", "TS", "MP4", "MP3音频", "M4A音频", "MP3", "M4A")
+
+
+def normalize_save_type(value) -> str:
+    """把配置里的保存格式统一成录制分支用的写法。
+
+    配置写的是小写 `mp4`，而各处分支比较的是 `"MP4"`；之前是在外层循环读配置后
+    隔了一段才 .upper()，另一个线程在中间读到的是未规范化的 `mp4`——结果既不进
+    `record_save_type == "MP4"` 分支、又不满足 `save_type == "TS"` 的转封装条件，
+    直接掉进 TS 兜底分支并留下转不掉的 .ts。现在读到就规范化。
+    """
+    v = str(value or '').strip().upper()
+    return v if v in SAVE_TYPE_VALUES else "TS"
+
+
 def read_config_value(config_parser: configparser.RawConfigParser, section: str, option: str, default_value: Any) \
         -> Any:
     try:
@@ -2557,7 +2572,7 @@ while True:
     folder_by_title = options.get(read_config_value(config, '录制设置', '保存文件夹是否以标题区分', "否"), False)
     filename_by_title = options.get(read_config_value(config, '录制设置', '保存文件名是否包含标题', "否"), False)
     clean_emoji = options.get(read_config_value(config, '录制设置', '是否去除名称中的表情符号', "是"), True)
-    video_save_type = read_config_value(config, '录制设置', '视频保存格式ts|mkv|flv|mp4|mp3音频|m4a音频', "ts")
+    video_save_type = normalize_save_type(read_config_value(config, '录制设置', '视频保存格式ts|mkv|flv|mp4|mp3音频|m4a音频', "ts"))
     video_record_quality = read_config_value(config, '录制设置', '原画|超清|高清|标清|流畅', "原画")
     use_proxy = options.get(read_config_value(config, '录制设置', '是否使用代理ip(是/否)', "是"), False)
     proxy_addr_bak = read_config_value(config, '录制设置', '代理地址', "")
@@ -2745,11 +2760,7 @@ while True:
     laixiu_cookie = read_config_value(config, 'Cookie', 'laixiu_cookie', '')
     picarto_cookie = read_config_value(config, 'Cookie', 'picarto_cookie', '')
 
-    video_save_type_list = ("FLV", "MKV", "TS", "MP4", "MP3音频", "M4A音频", "MP3", "M4A")
-    if video_save_type and video_save_type.upper() in video_save_type_list:
-        video_save_type = video_save_type.upper()
-    else:
-        video_save_type = "TS"
+    video_save_type = normalize_save_type(video_save_type)
 
     check_path = video_save_path or default_path
     if utils.check_disk_capacity(check_path, show=first_run) < disk_space_limit:
