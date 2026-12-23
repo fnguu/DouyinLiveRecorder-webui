@@ -1,6 +1,6 @@
 ![video_spider](https://socialify.git.ci/ihmily/DouyinLiveRecorder/image?font=Inter&forks=1&language=1&owner=1&pattern=Circuit%20Board&stargazers=1&theme=Light)
 
-> ## 🖥️ 本仓库是带 WebUI 控制台 + 弹幕录制的容器版（当前版本 v4.1.0）
+> ## 🖥️ 本仓库是带 WebUI 控制台 + 弹幕录制的容器版
 >
 > 在上游 [v4.0.7](https://github.com/ihmily/DouyinLiveRecorder/releases/tag/v4.0.7) 基础上增加两块能力：
 >
