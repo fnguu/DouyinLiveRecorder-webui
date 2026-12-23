@@ -1178,6 +1178,132 @@ def bili_quick_live(record_url: str) -> bool:
         return False
 
 
+def prepare_record_target(full_path, anchor_name, title_in_name, now, save_type, split, audio=False):
+    """Return (save_file_path, filename, dm_base, now_used) for one recording session.
+
+    audio=True reproduces the original audio branch (it refreshes now even when
+    not splitting); video formats refresh now only in split mode.
+    """
+    if audio:
+        now = time.strftime(SEGMENT_TIME_FMT, time.localtime())
+        extension = "mp3" if "m4a" not in str(save_type).lower() else "m4a"
+    else:
+        extension = {"FLV": "flv", "MKV": "mkv", "MP4": "mp4"}.get(save_type, "ts")
+    if split:
+        if not audio:
+            now = time.strftime(SEGMENT_TIME_FMT, time.localtime())
+        save_file_path = segment_template(full_path, anchor_name, title_in_name, extension)
+        dm_base = f"{full_path}/{anchor_name}_{title_in_name}{now}.{extension}"
+    else:
+        save_file_path = f"{full_path}/{anchor_name}_{title_in_name}{now}.{extension}"
+        dm_base = None
+    filename = anchor_name + f'_{title_in_name}' + now + f".{extension}"
+    return save_file_path, filename, dm_base, now
+
+
+def build_record_ffmpeg_args(save_type, split, split_time, save_file_path,
+                             record_h265=False, audio=False):
+    """Return the output-related ffmpeg args for save_type/split mode."""
+    if audio:
+        if "MP3" in save_type:
+            if split:
+                return ["-map", "0:a", "-c:a", "libmp3lame", "-ab", "320k",
+                        "-f", "segment", "-segment_time", split_time, "-strftime", "1",
+                        "-reset_timestamps", "1", save_file_path]
+            return ["-map", "0:a", "-c:a", "libmp3lame", "-ab", "320k", save_file_path]
+        if split:
+            return ["-map", "0:a", "-c:a", "aac", "-bsf:a", "aac_adtstoasc", "-ab", "320k",
+                    "-f", "segment", "-segment_time", split_time, "-strftime", "1",
+                    "-segment_format", "mpegts", "-reset_timestamps", "1", save_file_path]
+        return ["-map", "0:a", "-c:a", "aac", "-bsf:a", "aac_adtstoasc", "-ab", "320k",
+                "-movflags", "+faststart", save_file_path]
+
+    if save_type == "FLV":
+        if split:
+            return ["-map", "0", "-c:v", "copy", "-c:a", "copy", "-bsf:a", "aac_adtstoasc",
+                    "-f", "segment", "-segment_time", split_time, "-strftime", "1",
+                    "-segment_format", "flv", "-reset_timestamps", "1", save_file_path]
+        return ["-map", "0", "-c:v", "copy", "-c:a", "copy", "-bsf:a", "aac_adtstoasc",
+                "-f", "flv", save_file_path]
+
+    if save_type == "MKV":
+        if split:
+            return ["-flags", "global_header", "-c:v", "copy", "-c:a", "aac", "-map", "0",
+                    "-f", "segment", "-segment_time", split_time, "-strftime", "1",
+                    "-segment_format", "matroska", "-reset_timestamps", "1", save_file_path]
+        return ["-flags", "global_header", "-map", "0", "-c:v", "copy", "-c:a", "copy",
+                "-f", "matroska", save_file_path]
+
+    if save_type == "MP4":
+        if split:
+            args = ["-c:v", "copy", "-c:a", "aac", "-map", "0", "-f", "segment",
+                    "-segment_time", split_time, "-strftime", "1", "-segment_format", "mp4",
+                    "-reset_timestamps", "1", "-movflags", "+frag_keyframe+empty_moov"]
+            if record_h265:
+                args += ["-tag:v", "hvc1"]
+            return args + [save_file_path]
+        args = ["-map", "0", "-c:v", "copy", "-c:a", "copy", "-f", "mp4"]
+        if record_h265:
+            args += ["-tag:v", "hvc1"]
+        return args + [save_file_path]
+
+    # TS fallback
+    if split:
+        return ["-c:v", "copy", "-c:a", "copy", "-map", "0", "-f", "segment",
+                "-segment_time", split_time, "-strftime", "1", "-segment_format", "mpegts",
+                "-reset_timestamps", "1", save_file_path]
+    return ["-c:v", "copy", "-c:a", "copy", "-map", "0", "-f", "mpegts", save_file_path]
+
+
+def run_record_subprocess(record_name, record_url, ffmpeg_command, save_type,
+                          custom_script, dm_base):
+    """Run check_subprocess; log CalledProcessError like the old branch blocks did."""
+    global error_count
+    try:
+        return check_subprocess(
+            record_name,
+            record_url,
+            ffmpeg_command,
+            save_type,
+            custom_script,
+            danmaku_base=dm_base
+        )
+    except subprocess.CalledProcessError as e:
+        logger.error(f"错误信息: {e} 发生错误的行数: {e.__traceback__.tb_lineno}")
+        with max_request_lock:
+            error_count += 1
+            error_window.append(1)
+        return False
+
+
+def postprocess_flv_recording(full_path, anchor_name, title_in_name, save_file_path,
+                              split, split_time, now):
+    """FLV branch post-processing: convert/segment to mp4 (or flv) after recording."""
+    try:
+        if converts_to_mp4:
+            seg_file_path = f"{full_path}/{anchor_name}_{title_in_name}%03d.mp4"
+            if split:
+                segment_video(
+                    save_file_path, seg_file_path,
+                    segment_format='mp4', segment_time=split_time,
+                    is_original_delete=delete_origin_file,
+                    start_time=now,
+                )
+            else:
+                _start_conversion(save_file_path, delete_origin_file)
+        else:
+            seg_file_path = f"{full_path}/{anchor_name}_{title_in_name}%03d.flv"
+            if split:
+                segment_video(
+                    save_file_path, seg_file_path,
+                    segment_format='flv', segment_time=split_time,
+                    is_original_delete=delete_origin_file,
+                    start_time=now,
+                )
+    except Exception as e:
+        logger.error(f"转码失败: {e} ")
+
+
 def start_record(url_data: tuple, count_variable: int = -1) -> None:
     global error_count
 
@@ -1931,84 +2057,23 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                             logger.warning("FLV is not supported for h265 codec, use TS format instead")
                                             record_save_type = "TS"
 
-                                if only_audio_record or any(i in record_save_type for i in ['MP3', 'M4A']):
-                                    try:
-                                        now = time.strftime(SEGMENT_TIME_FMT, time.localtime())
-                                        extension = "mp3" if "m4a" not in record_save_type.lower() else "m4a"
-                                        if split_video_by_time:
-                                            save_file_path = segment_template(
-                                                full_path, anchor_name, title_in_name, extension)
-                                            dm_base = f"{full_path}/{anchor_name}_{title_in_name}{now}.{extension}"
-                                        else:
-                                            save_file_path = (f"{full_path}/{anchor_name}_{title_in_name}{now}"
-                                                              f".{extension}")
+                                is_audio_branch = (only_audio_record or
+                                                   any(i in record_save_type for i in ['MP3', 'M4A']))
 
-                                        if split_video_by_time:
-                                            print(f'\r{anchor_name} 准备开始录制音频: {save_file_path}')
+                                if is_audio_branch:
+                                    save_file_path, filename, dm_base, now = prepare_record_target(
+                                        full_path, anchor_name, title_in_name, now,
+                                        record_save_type, split_video_by_time, audio=True)
+                                    if split_video_by_time:
+                                        print(f'\r{anchor_name} 准备开始录制音频: {save_file_path}')
+                                    ffmpeg_command.extend(build_record_ffmpeg_args(
+                                        record_save_type, split_video_by_time, split_time,
+                                        save_file_path, record_h265, audio=True))
+                                    if run_record_subprocess(record_name, record_url, ffmpeg_command,
+                                                             record_save_type, custom_script, dm_base):
+                                        return
 
-                                            if "MP3" in record_save_type:
-                                                command = [
-                                                    "-map", "0:a",
-                                                    "-c:a", "libmp3lame",
-                                                    "-ab", "320k",
-                                                    "-f", "segment",
-                                                    "-segment_time", split_time,
-                                                    "-strftime", "1",
-                                                    "-reset_timestamps", "1",
-                                                    save_file_path,
-                                                ]
-                                            else:
-                                                command = [
-                                                    "-map", "0:a",
-                                                    "-c:a", "aac",
-                                                    "-bsf:a", "aac_adtstoasc",
-                                                    "-ab", "320k",
-                                                    "-f", "segment",
-                                                    "-segment_time", split_time,
-                                                    "-strftime", "1",
-                                                    "-segment_format", 'mpegts',
-                                                    "-reset_timestamps", "1",
-                                                    save_file_path,
-                                                ]
-
-                                        else:
-                                            if "MP3" in record_save_type:
-                                                command = [
-                                                    "-map", "0:a",
-                                                    "-c:a", "libmp3lame",
-                                                    "-ab", "320k",
-                                                    save_file_path,
-                                                ]
-
-                                            else:
-                                                command = [
-                                                    "-map", "0:a",
-                                                    "-c:a", "aac",
-                                                    "-bsf:a", "aac_adtstoasc",
-                                                    "-ab", "320k",
-                                                    "-movflags", "+faststart",
-                                                    save_file_path,
-                                                ]
-
-                                        ffmpeg_command.extend(command)
-                                        comment_end = check_subprocess(
-                                            record_name,
-                                            record_url,
-                                            ffmpeg_command,
-                                            record_save_type,
-                                            custom_script,
-                                            danmaku_base=dm_base
-                                        )
-                                        if comment_end:
-                                            return
-
-                                    except subprocess.CalledProcessError as e:
-                                        logger.error(f"错误信息: {e} 发生错误的行数: {e.__traceback__.tb_lineno}")
-                                        with max_request_lock:
-                                            error_count += 1
-                                            error_window.append(1)
-
-                                if only_flv_record:
+                                elif only_flv_record:
                                     logger.info(f"Use Direct Downloader to Download FLV Stream: {record_url}")
                                     filename = anchor_name + f'_{title_in_name}' + now + '.flv'
                                     save_file_path = f'{full_path}/{filename}'
@@ -2052,263 +2117,21 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                             error_count += 1
                                             error_window.append(1)
 
-                                elif record_save_type == "FLV":
-                                    filename = anchor_name + f'_{title_in_name}' + now + ".flv"
-                                    print(f'{rec_info}/{filename}')
-                                    save_file_path = full_path + '/' + filename
-
-                                    try:
-                                        if split_video_by_time:
-                                            now = time.strftime(SEGMENT_TIME_FMT, time.localtime())
-                                            save_file_path = segment_template(
-                                                full_path, anchor_name, title_in_name, 'flv')
-                                            dm_base = f"{full_path}/{anchor_name}_{title_in_name}{now}.flv"
-                                            command = [
-                                                "-map", "0",
-                                                "-c:v", "copy",
-                                                "-c:a", "copy",
-                                                "-bsf:a", "aac_adtstoasc",
-                                                "-f", "segment",
-                                                "-segment_time", split_time,
-                                                "-strftime", "1",
-                                                "-segment_format", "flv",
-                                                "-reset_timestamps", "1",
-                                                save_file_path
-                                            ]
-
-                                        else:
-                                            command = [
-                                                "-map", "0",
-                                                "-c:v", "copy",
-                                                "-c:a", "copy",
-                                                "-bsf:a", "aac_adtstoasc",
-                                                "-f", "flv",
-                                                "{path}".format(path=save_file_path),
-                                            ]
-                                        ffmpeg_command.extend(command)
-
-                                        comment_end = check_subprocess(
-                                            record_name,
-                                            record_url,
-                                            ffmpeg_command,
-                                            record_save_type,
-                                            custom_script,
-                                            danmaku_base=dm_base
-                                        )
-                                        if comment_end:
-                                            return
-
-                                    except subprocess.CalledProcessError as e:
-                                        logger.error(f"错误信息: {e} 发生错误的行数: {e.__traceback__.tb_lineno}")
-                                        with max_request_lock:
-                                            error_count += 1
-                                            error_window.append(1)
-
-                                    try:
-                                        if converts_to_mp4:
-                                            seg_file_path = f"{full_path}/{anchor_name}_{title_in_name}%03d.mp4"
-                                            if split_video_by_time:
-                                                segment_video(
-                                                    save_file_path, seg_file_path,
-                                                    segment_format='mp4', segment_time=split_time,
-                                                    is_original_delete=delete_origin_file,
-                                                    start_time=now,
-                                                )
-                                            else:
-                                                _start_conversion(save_file_path, delete_origin_file)
-
-                                        else:
-                                            seg_file_path = f"{full_path}/{anchor_name}_{title_in_name}%03d.flv"
-                                            if split_video_by_time:
-                                                segment_video(
-                                                    save_file_path, seg_file_path,
-                                                    segment_format='flv', segment_time=split_time,
-                                                    is_original_delete=delete_origin_file,
-                                                    start_time=now,
-                                                )
-                                    except Exception as e:
-                                        logger.error(f"转码失败: {e} ")
-
-                                elif record_save_type == "MKV":
-                                    filename = anchor_name + f'_{title_in_name}' + now + ".mkv"
-                                    print(f'{rec_info}/{filename}')
-                                    save_file_path = full_path + '/' + filename
-
-                                    try:
-                                        if split_video_by_time:
-                                            now = time.strftime(SEGMENT_TIME_FMT, time.localtime())
-                                            save_file_path = segment_template(
-                                                full_path, anchor_name, title_in_name, 'mkv')
-                                            dm_base = f"{full_path}/{anchor_name}_{title_in_name}{now}.mkv"
-                                            command = [
-                                                "-flags", "global_header",
-                                                "-c:v", "copy",
-                                                "-c:a", "aac",
-                                                "-map", "0",
-                                                "-f", "segment",
-                                                "-segment_time", split_time,
-                                                "-strftime", "1",
-                                                "-segment_format", "matroska",
-                                                "-reset_timestamps", "1",
-                                                save_file_path,
-                                            ]
-
-                                        else:
-                                            command = [
-                                                "-flags", "global_header",
-                                                "-map", "0",
-                                                "-c:v", "copy",
-                                                "-c:a", "copy",
-                                                "-f", "matroska",
-                                                "{path}".format(path=save_file_path),
-                                            ]
-                                        ffmpeg_command.extend(command)
-
-                                        comment_end = check_subprocess(
-                                            record_name,
-                                            record_url,
-                                            ffmpeg_command,
-                                            record_save_type,
-                                            custom_script,
-                                            danmaku_base=dm_base
-                                        )
-                                        if comment_end:
-                                            return
-
-                                    except subprocess.CalledProcessError as e:
-                                        logger.error(f"错误信息: {e} 发生错误的行数: {e.__traceback__.tb_lineno}")
-                                        with max_request_lock:
-                                            error_count += 1
-                                            error_window.append(1)
-
-                                elif record_save_type == "MP4":
-                                    filename = anchor_name + f'_{title_in_name}' + now + ".mp4"
-                                    print(f'{rec_info}/{filename}')
-                                    save_file_path = full_path + '/' + filename
-
-                                    try:
-                                        if split_video_by_time:
-                                            now = time.strftime(SEGMENT_TIME_FMT, time.localtime())
-                                            save_file_path = segment_template(
-                                                full_path, anchor_name, title_in_name, 'mp4')
-                                            dm_base = f"{full_path}/{anchor_name}_{title_in_name}{now}.mp4"
-                                            command = [
-                                                "-c:v", "copy",
-                                                "-c:a", "aac",
-                                                "-map", "0",
-                                                "-f", "segment",
-                                                "-segment_time", split_time,
-                                                "-strftime", "1",
-                                                "-segment_format", "mp4",
-                                                "-reset_timestamps", "1",
-                                                "-movflags", "+frag_keyframe+empty_moov",
-                                            ]
-                                            if record_h265:
-                                                # Apple 生态只认 hvc1 标签，ffmpeg 默认写 hev1
-                                                command += ["-tag:v", "hvc1"]
-                                            command.append(save_file_path)
-
-                                        else:
-                                            command = [
-                                                "-map", "0",
-                                                "-c:v", "copy",
-                                                "-c:a", "copy",
-                                                "-f", "mp4",
-                                            ]
-                                            if record_h265:
-                                                command += ["-tag:v", "hvc1"]
-                                            command.append(save_file_path)
-
-                                        ffmpeg_command.extend(command)
-                                        comment_end = check_subprocess(
-                                            record_name,
-                                            record_url,
-                                            ffmpeg_command,
-                                            record_save_type,
-                                            custom_script,
-                                            danmaku_base=dm_base
-                                        )
-                                        if comment_end:
-                                            return
-
-                                    except subprocess.CalledProcessError as e:
-                                        logger.error(f"错误信息: {e} 发生错误的行数: {e.__traceback__.tb_lineno}")
-                                        with max_request_lock:
-                                            error_count += 1
-                                            error_window.append(1)
-
                                 else:
-                                    if split_video_by_time:
-                                        now = time.strftime("%Y-%m-%d_%H-%M-%S", time.localtime())
-                                        filename = anchor_name + f'_{title_in_name}' + now + ".ts"
-                                        print(f'{rec_info}/{filename}')
-
-                                        try:
-                                            save_file_path = segment_template(
-                                                full_path, anchor_name, title_in_name, 'ts')
-                                            dm_base = f"{full_path}/{anchor_name}_{title_in_name}{now}.ts"
-                                            command = [
-                                                "-c:v", "copy",
-                                                "-c:a", "copy",
-                                                "-map", "0",
-                                                "-f", "segment",
-                                                "-segment_time", split_time,
-                                                "-strftime", "1",
-                                                "-segment_format", 'mpegts',
-                                                "-reset_timestamps", "1",
-                                                save_file_path,
-                                            ]
-
-                                            ffmpeg_command.extend(command)
-                                            comment_end = check_subprocess(
-                                                record_name,
-                                                record_url,
-                                                ffmpeg_command,
-                                                record_save_type,
-                                                custom_script,
-                                                danmaku_base=dm_base
-                                            )
-                                            if comment_end:
-                                                return
-
-                                        except subprocess.CalledProcessError as e:
-                                            logger.error(
-                                                f"错误信息: {e} 发生错误的行数: {e.__traceback__.tb_lineno}")
-                                            with max_request_lock:
-                                                error_count += 1
-                                                error_window.append(1)
-
-                                    else:
-                                        filename = anchor_name + f'_{title_in_name}' + now + ".ts"
-                                        print(f'{rec_info}/{filename}')
-                                        save_file_path = full_path + '/' + filename
-
-                                        try:
-                                            command = [
-                                                "-c:v", "copy",
-                                                "-c:a", "copy",
-                                                "-map", "0",
-                                                "-f", "mpegts",
-                                                save_file_path,
-                                            ]
-
-                                            ffmpeg_command.extend(command)
-                                            comment_end = check_subprocess(
-                                                record_name,
-                                                record_url,
-                                                ffmpeg_command,
-                                                record_save_type,
-                                                custom_script,
-                                                danmaku_base=dm_base
-                                            )
-                                            if comment_end:
-                                                return
-
-                                        except subprocess.CalledProcessError as e:
-                                            logger.error(f"错误信息: {e} 发生错误的行数: {e.__traceback__.tb_lineno}")
-                                            with max_request_lock:
-                                                error_count += 1
-                                                error_window.append(1)
+                                    save_file_path, filename, dm_base, now = prepare_record_target(
+                                        full_path, anchor_name, title_in_name, now,
+                                        record_save_type, split_video_by_time)
+                                    print(f'{rec_info}/{filename}')
+                                    ffmpeg_command.extend(build_record_ffmpeg_args(
+                                        record_save_type, split_video_by_time, split_time,
+                                        save_file_path, record_h265))
+                                    if run_record_subprocess(record_name, record_url, ffmpeg_command,
+                                                             record_save_type, custom_script, dm_base):
+                                        return
+                                    if record_save_type == "FLV":
+                                        postprocess_flv_recording(
+                                            full_path, anchor_name, title_in_name,
+                                            save_file_path, split_video_by_time, split_time, now)
 
                                 count_time = time.time()
 
