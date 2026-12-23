@@ -362,6 +362,12 @@ def signal_handler(_signal, _frame):
     deadline = time.time() + 15
     while time.time() < deadline and recording:
         time.sleep(0.5)
+    # ffmpeg 已收尾后，可能还有 ts -> mp4 的转码线程在跑，等它们把 .part 写完改名
+    # （15 + 20 秒给 supervisord 的 stopwaitsecs=40 留出余量）
+    try:
+        wait_for_conversions(20)
+    except Exception:
+        pass
     # 弹幕连接也要正常关闭，否则 jsonl 里最后一批消息会丢
     for _mod in (danmaku, danmaku_bili):
         try:
@@ -598,39 +604,115 @@ def segment_video(converts_file_path: str, segment_save_file_path: str, segment_
         logger.error(f'An unknown error occurred: {e}')
 
 
+_CONVERT_THREADS = set()
+_CONVERT_LOCK = threading.Lock()
+
+
 def converts_mp4(converts_file_path: str, is_original_delete: bool = True) -> None:
+    """把 ts/flv 等容器转成 mp4：先写 .part，成功后再原子改名。
+
+    源文件只有在成片生成并校验后才按配置删除，进程被中断最多留下一个 .part，
+    不会出现“原 ts 已删、mp4 只写了一半”的情况。
+    """
+    tmp_path = ''
     try:
-        if os.path.exists(converts_file_path) and os.path.getsize(converts_file_path) > 0:
-            if converts_to_h264:
-                color_obj.print_colored("正在转码为MP4格式并重新编码为h264\n", color_obj.YELLOW)
-                ffmpeg_command = [
-                    "ffmpeg", "-i", converts_file_path,
-                    "-c:v", "libx264",
-                    "-preset", "veryfast",
-                    "-crf", "23",
-                    "-vf", "format=yuv420p",
-                    "-c:a", "copy",
-                    "-f", "mp4", converts_file_path.rsplit('.', maxsplit=1)[0] + ".mp4",
-                ]
-            else:
-                color_obj.print_colored("正在转码为MP4格式\n", color_obj.YELLOW)
-                ffmpeg_command = [
-                    "ffmpeg", "-i", converts_file_path,
-                    "-c:v", "copy",
-                    "-c:a", "copy",
-                    "-f", "mp4", converts_file_path.rsplit('.', maxsplit=1)[0] + ".mp4",
-                ]
-            _output = subprocess.check_output(
-                ffmpeg_command, stderr=subprocess.STDOUT, startupinfo=get_startup_info(os_type)
-            )
+        if not os.path.exists(converts_file_path) or os.path.getsize(converts_file_path) <= 0:
+            return
+        out_path = converts_file_path.rsplit('.', maxsplit=1)[0] + '.mp4'
+        if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+            # 已有成片：不重复转，只按配置清理源文件
             if is_original_delete:
-                time.sleep(1)
-                if os.path.exists(converts_file_path):
-                    os.remove(converts_file_path)
+                os.remove(converts_file_path)
+            return
+        tmp_path = out_path + '.part'
+        if converts_to_h264:
+            color_obj.print_colored("正在转码为MP4格式并重新编码为h264\n", color_obj.YELLOW)
+            ffmpeg_command = [
+                "ffmpeg", "-y", "-nostdin", "-i", converts_file_path,
+                "-c:v", "libx264",
+                "-preset", "veryfast",
+                "-crf", "23",
+                "-vf", "format=yuv420p",
+                "-c:a", "copy",
+                "-f", "mp4", tmp_path,
+            ]
+        else:
+            color_obj.print_colored("正在转码为MP4格式\n", color_obj.YELLOW)
+            ffmpeg_command = [
+                "ffmpeg", "-y", "-nostdin", "-i", converts_file_path,
+                "-c:v", "copy",
+                "-c:a", "copy",
+                "-f", "mp4", tmp_path,
+            ]
+        _output = subprocess.check_output(
+            ffmpeg_command, stderr=subprocess.STDOUT, startupinfo=get_startup_info(os_type)
+        )
+        if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) <= 0:
+            raise RuntimeError('转码结果为空')
+        os.replace(tmp_path, out_path)
+        if is_original_delete and os.path.exists(converts_file_path):
+            os.remove(converts_file_path)
     except subprocess.CalledProcessError as e:
         logger.error(f'Error occurred during conversion: {e}')
     except Exception as e:
         logger.error(f'An unknown error occurred: {e}')
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def _start_conversion(path: str, delete_origin: bool) -> None:
+    """后台转封装，并登记线程，容器停止时能等到它写完。"""
+    def _run():
+        try:
+            converts_mp4(path, delete_origin)
+        finally:
+            with _CONVERT_LOCK:
+                _CONVERT_THREADS.discard(threading.current_thread())
+
+    th = threading.Thread(target=_run, name=f'convert_{os.path.basename(path)}', daemon=True)
+    with _CONVERT_LOCK:
+        _CONVERT_THREADS.add(th)
+    th.start()
+
+
+def wait_for_conversions(timeout: float = 25.0) -> None:
+    """停止时给正在转的 mp4 一段收尾时间（有上限，不会卡死容器）。"""
+    deadline = time.time() + timeout
+    while True:
+        with _CONVERT_LOCK:
+            alive = [t for t in _CONVERT_THREADS if t.is_alive()]
+        if not alive or time.time() >= deadline:
+            return
+        for th in alive:
+            th.join(timeout=max(0.05, min(0.5, deadline - time.time())))
+
+
+def convert_recorded_ts(save_file_path: str, split: bool, since: float = 0.0) -> None:
+    """录制收尾统一走这里：正常下播 / 卡死 / 出错 / 被停止都把 ts 转成 mp4。
+
+    split 时按“主播_标题”前缀找本场分段，只处理 .ts，避免把 xml/ass 当视频转；
+    since 用来排除同目录里上一场的旧分段。
+    """
+    if not converts_to_mp4:
+        return
+    if not split:
+        _start_conversion(save_file_path, delete_origin_file)
+        return
+    prefix = segment_prefix(save_file_path)
+    for path in utils.get_file_paths(os.path.dirname(save_file_path)):
+        if prefix not in path or not path.lower().endswith('.ts'):
+            continue
+        if since:
+            try:
+                if os.path.getmtime(path) < since - 5:
+                    continue
+            except OSError:
+                continue
+        _start_conversion(path, delete_origin_file)
 
 
 def converts_m4a(converts_file_path: str, is_original_delete: bool = True) -> None:
@@ -834,6 +916,7 @@ def ffmpeg_quit(process) -> None:
 def check_subprocess(record_name: str, record_url: str, ffmpeg_command: list, save_type: str,
                      script_command: str | None = None, danmaku_base: str | None = None) -> bool:
     save_file_path = ffmpeg_command[-1]
+    session_started = time.time()
     # 分段录制时输出是 xxx%Y-%m-%d_%H-%M-%S.mp4 这样的模板，弹幕文件得用「本段开始时间」
     # 那个真实前缀，调用方会把它作为 danmaku_base 传进来
     dm_base = str(danmaku_base or save_file_path)
@@ -930,6 +1013,8 @@ def check_subprocess(record_name: str, record_url: str, ffmpeg_command: list, sa
             clear_record_info(record_name, record_url)
             ffmpeg_quit(process)
             stop_danmaku_by_key(danmaku_key)
+            if save_type == 'TS':
+                convert_recorded_ts(save_file_path, split_video_by_time, session_started)
             ui_unmark(record_url)
             return True
         time.sleep(1)
@@ -1002,17 +1087,9 @@ def check_subprocess(record_name: str, record_url: str, ffmpeg_command: list, sa
         color_obj.print_colored(f"\n{record_name} {stop_time} 直播录制出错,返回码: {return_code}\n", color_obj.RED)
 
     # 只要是 TS 录的、开了自动转 mp4，不管怎么结束（正常下播 / 卡死 / 出错 / 被停）
-    # 都把已经落盘的片段转成 mp4 再删掉 ts —— 以前只在 return_code == 0 时转，
-    # 异常结束的场次就留下了没人管的 .ts。
-    if converts_to_mp4 and save_type == 'TS':
-        if split_video_by_time:
-            file_paths = utils.get_file_paths(os.path.dirname(save_file_path))
-            prefix = segment_prefix(save_file_path)
-            for path in file_paths:
-                if prefix in path and path.lower().endswith('.ts'):
-                    threading.Thread(target=converts_mp4, args=(path, delete_origin_file)).start()
-        else:
-            threading.Thread(target=converts_mp4, args=(save_file_path, delete_origin_file)).start()
+    # 都走同一个入口转封装：先写 .part，成功再改名并按配置删除原 ts。
+    if save_type == 'TS':
+        convert_recorded_ts(save_file_path, split_video_by_time, session_started)
 
     recording.discard(record_name)
     ui_mark(record_url, status='live', name=record_name, file='')
@@ -2038,10 +2115,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                                     start_time=now,
                                                 )
                                             else:
-                                                threading.Thread(
-                                                    target=converts_mp4,
-                                                    args=(save_file_path, delete_origin_file)
-                                                ).start()
+                                                _start_conversion(save_file_path, delete_origin_file)
 
                                         else:
                                             seg_file_path = f"{full_path}/{anchor_name}_{title_in_name}%03d.flv"
@@ -2195,18 +2269,6 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                                 danmaku_base=dm_base
                                             )
                                             if comment_end:
-                                                if converts_to_mp4:
-                                                    file_paths = utils.get_file_paths(os.path.dirname(save_file_path))
-                                                    prefix = segment_prefix(save_file_path)
-                                                    for path in file_paths:
-                                                        if prefix in path:
-                                                            try:
-                                                                threading.Thread(
-                                                                    target=converts_mp4,
-                                                                    args=(path, delete_origin_file)
-                                                                ).start()
-                                                            except subprocess.CalledProcessError as e:
-                                                                logger.error(f"转码失败: {e} ")
                                                 return
 
                                         except subprocess.CalledProcessError as e:
@@ -2240,9 +2302,6 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                                 danmaku_base=dm_base
                                             )
                                             if comment_end:
-                                                threading.Thread(
-                                                    target=converts_mp4, args=(save_file_path, delete_origin_file)
-                                                ).start()
                                                 return
 
                                         except subprocess.CalledProcessError as e:
@@ -2466,7 +2525,6 @@ def read_max_lines_setting(config_parser: configparser.RawConfigParser) -> int:
     """
     for option in ('弹幕字幕同屏行数', '弹幕字幕同屏行数(0'):
         try:
-            config_parser.read(config_file, encoding=text_encoding)
             raw = config_parser.get('录制设置', option)
         except (configparser.NoSectionError, configparser.NoOptionError):
             continue
@@ -2493,9 +2551,13 @@ def normalize_save_type(value) -> str:
 
 def read_config_value(config_parser: configparser.RawConfigParser, section: str, option: str, default_value: Any) \
         -> Any:
-    try:
+    """从本轮配置快照里读一个键。
 
-        config_parser.read(config_file, encoding=text_encoding)
+    文件只在每轮开头读一次（见 _load_config_snapshot），不要在这里再
+    config_parser.read()：几十个个键每个都读一次文件，既慢又会在录制线程
+    面前形成“读到一半”的竞态窗口。
+    """
+    try:
         if '录制设置' not in config_parser.sections():
             config_parser.add_section('录制设置')
         if '推送配置' not in config_parser.sections():
@@ -2515,7 +2577,18 @@ def read_config_value(config_parser: configparser.RawConfigParser, section: str,
 options = {"是": True, "否": False}
 # strict=False：同一节里出现重复键（历史上 configparser 重写导致的大小写变体、
 # 或用户手改）时不再直接抛 DuplicateOptionError 崩掉整个录制进程
-config = configparser.RawConfigParser(strict=False)
+def _load_config_snapshot() -> configparser.RawConfigParser:
+    """读一次 config.ini，形成这一轮使用的配置快照。
+
+    每轮都新建解析器：键被删掉时不会残留旧值；read_config_value 只读快照，
+    不再逐键重复读文件。
+    """
+    parser = configparser.RawConfigParser(strict=False)
+    parser.read(config_file, encoding=text_encoding)
+    return parser
+
+
+config = _load_config_snapshot()
 language = read_config_value(config, '录制设置', 'language(zh_cn/en)', "zh_cn")
 skip_proxy_check = options.get(read_config_value(config, '录制设置', '是否跳过代理检测(是/否)', "否"), False)
 if language and 'en' not in language.lower():
@@ -2544,11 +2617,11 @@ except Exception as err:
     print("An unexpected error occurred:", err)
 
 while True:
-
     try:
         if not os.path.isfile(config_file):
             with open(config_file, 'w', encoding=text_encoding) as file:
                 pass
+        config = _load_config_snapshot()
 
         ini_URL_content = ''
         if os.path.isfile(url_config_file):
@@ -2953,7 +3026,8 @@ while True:
                     new_word = replace_words[1]
                 update_file(url_config_file, old_str=replace_words[0], new_str=new_word, start_str=start_with)
 
-        text_no_repeat_url = list(set(url_tuples_list))
+        # 去重但保持 URL_config.ini 里的顺序：set 会让序号/推送顺序每次重启都变
+        text_no_repeat_url = list(dict.fromkeys(url_tuples_list))
 
         if len(text_no_repeat_url) > 0:
             for url_tuple in text_no_repeat_url:
