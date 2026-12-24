@@ -233,7 +233,7 @@
     }
     const q = state.search.trim().toLowerCase();
     if (!q) return true;
-    return `${a.display_name || ''} ${a.name || ''} ${a.url} ${a.platform}`.toLowerCase().includes(q);
+    return `${a.serial ? '序号' + a.serial + ' #' + a.serial + ' ' : ''}${a.display_name || ''} ${a.name || ''} ${a.url} ${a.platform}`.toLowerCase().includes(q);
   }
 
   function anchorRow(a) {
@@ -246,7 +246,10 @@
         <div class="col-anchor">
           <div class="avatar" style="background:${colorOf(a.platform)}">${esc(initialOf(a.display_name))}</div>
           <div class="anchor-main">
-            <button class="anchor-name" data-act="files" title="查看录制文件">${esc(a.display_name)}</button>
+            <div class="anchor-title">
+              <button class="anchor-name" data-act="files" title="查看录制文件">${esc(a.display_name)}</button>
+              ${a.serial ? '<span class="anchor-serial" title="录制器序号（日志与推送里的「序号' + a.serial + '」）">序号' + a.serial + '</span>' : ''}
+            </div>
             <div class="anchor-url" title="${esc(a.url)}">${esc(a.url)}</div>
           </div>
         </div>
@@ -534,7 +537,7 @@
   async function openFilesModal(a) {
     stopPlayer();
     openModal({
-      title: `${a.display_name} · 录制文件`,
+      title: `${a.serial ? '序号' + a.serial + ' ' : ''}${a.display_name} · 录制文件`,
       width: 960,
       body: '<div id="files-body"><div class="mini-empty" style="padding:24px;text-align:center">正在扫描录像目录…</div></div>',
       footer: '<button class="btn ghost" onclick="__closeModal()">关闭</button>',

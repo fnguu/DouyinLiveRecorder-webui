@@ -288,13 +288,25 @@ def auth_reset(request: Request, payload: Dict[str, Any] = Body(...)):
 
 
 
-def _state_of(anchor: dict, tm: dict | None = None) -> dict:
+def _state_of(anchor: dict, tm: dict | None = None, serials: dict | None = None) -> dict:
     """把实时状态叠加到主播信息上。"""
     if tm is None:
         tm = thread_map()
     rt = read_runtime()
     item = dict(anchor)
     thread = tm.get(norm_url(anchor['url']))
+    # 录制器序号（日志/推送里的「序号N」）：优先取运行中线程的实际编号，
+    # 否则按 URL_config.ini 启用行的顺序推算；停用的主播不占号
+    serial = None
+    if thread:
+        m = re.match(r'^序号(\d+)\s', str(thread.get('name') or ''))
+        if m:
+            serial = int(m.group(1))
+    if serial is None and anchor.get('enabled'):
+        if serials is None:
+            serials = anchors_mod.serial_map()
+        serial = serials.get(norm_url(anchor['url']))
+    item['serial'] = serial
     if not anchor.get('enabled'):
         item['state'] = 'disabled'
         item['state_text'] = '已停止'
@@ -498,7 +510,8 @@ def list_anchors():
     state = anchors_mod.sync_from_file()
     tm = thread_map()
     _touch_last_live(state, tm)
-    return {'items': _display_order([_state_of(a, tm) for a in state['anchors']])}
+    serials = anchors_mod.serial_map()
+    return {'items': _display_order([_state_of(a, tm, serials) for a in state['anchors']])}
 
 
 @app.get('/api/anchors/{anchor_id}/files')

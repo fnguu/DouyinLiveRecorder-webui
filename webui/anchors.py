@@ -186,6 +186,25 @@ def _find(state: dict, anchor_id: str):
 
 
 # ---------------------------------------------------------------- 对外操作
+def serial_map() -> dict:
+    """URL_config.ini 里启用（未注释）的行按顺序分配 1..N：{norm_url: 序号}。
+
+    与录制器日志、推送里的「序号N」同一套规则：只看未注释的行、按文件顺序、
+    同一地址只算一次（main.py 用 dict.fromkeys 保序去重）；停用行不占号。
+    """
+    serials = {}
+    n = 0
+    for e in _read_entries():
+        if e['commented']:
+            continue
+        key = norm_url(e['url'])
+        if not key or key in serials:
+            continue
+        n += 1
+        serials[key] = n
+    return serials
+
+
 def list_anchors() -> list:
     state = sync_from_file()
     return state['anchors']
